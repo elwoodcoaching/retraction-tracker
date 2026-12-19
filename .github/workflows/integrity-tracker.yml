@@ -1,0 +1,169 @@
+# Research-integrity tracker: runs once a day on GitHub's servers.
+# Keeps its working database in a release called "tracker-state" (not in the
+# repo, so the site stays small) and commits only the small JSON files the
+# tracker page reads, in data/integrity/.
+name: Integrity tracker
+
+on:
+  schedule:
+    - cron: "23 8 * * *"   # daily, 08:23 UTC (1:23 a.m. in Tucson)
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # update data/integrity and the state release
+  issues: write     # open review issues for candidate changes
+
+concurrency:
+  group: integrity-tracker
+  cancel-in-progress: false
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+      STATE_KEY: ${{ secrets.STATE_KEY }}
+      # Review issues open in the private site repo, not here.
+      TRACKER_REVIEW_REPO: elwoodcoaching/AsturiasProject
+      TRACKER_REVIEW_TOKEN: ${{ secrets.REVIEW_TOKEN }}
+      TRACKER_STATE: state
+      TRACKER_SITE_DATA: data/integrity
+      TRACKER_REVIEW: issues
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils zstd
+          pip install -q numpy
+
+      - name: Check the state key
+        run: |
+          if [ -z "$STATE_KEY" ]; then
+            echo "::error::Add a STATE_KEY secret (any long password). This repo is public, so the database is stored encrypted."
+            exit 1
+          fi
+
+      - name: Restore the tracker database
+        run: |
+          mkdir -p state
+          if gh release view tracker-state >/dev/null 2>&1; then
+            gh release download tracker-state --dir state --pattern '*.enc' --clobber || true
+            for f in state/*.enc; do
+              [ -e "$f" ] || continue
+              openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:STATE_KEY -in "$f" -out "${f%.enc}"
+              rm "$f"
+              zstd -d -q --rm "${f%.enc}"
+            done
+          else
+            echo "First run: starting with an empty database."
+          fi
+          ls -la state
+
+      # Each step has a time budget in minutes; together they fit in under 6 hours.
+      # Work left over is picked up the next day.
+      - name: Announced corrections and retractions
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python notices.py 30
+        continue-on-error: true
+
+      - name: List of papers in scope
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python scope.py 50
+        continue-on-error: true
+
+      - name: Publisher metadata changes
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python metawatch.py 35 35
+        continue-on-error: true
+
+      - name: Full-text changes
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python textwatch.py 50
+        continue-on-error: true
+
+      - name: Compare with archived copies
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python history.py 50
+        continue-on-error: true
+
+      - name: Who funded corrected and retracted papers
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python funding.py 10
+        continue-on-error: true
+
+      - name: Prominent papers and authors
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python prominence.py 15
+        continue-on-error: true
+
+      - name: Authors with repeat retractions (their other papers are checked first)
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python people.py 10
+        continue-on-error: true
+
+      - name: What each correction notice says
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python noticetext.py 15
+        continue-on-error: true
+
+      - name: Vanished and republished papers
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state }
+        run: python vanish.py 25
+        continue-on-error: true
+
+      - name: Where retracted papers travelled (citation sentences, federal documents, courts, news)
+        working-directory: tracker
+        env:
+          TRACKER_STATE: ../state
+          S2_API_KEY: ${{ secrets.S2_API_KEY }}
+          COURTLISTENER_TOKEN: ${{ secrets.COURTLISTENER_TOKEN }}
+          DATA_GOV_KEY: ${{ secrets.DATA_GOV_KEY }}
+        run: python downstream.py 20
+        continue-on-error: true
+
+      - name: Build site data and review queue
+        working-directory: tracker
+        env: { TRACKER_STATE: ../state, TRACKER_SITE_DATA: ../data/integrity }
+        run: python publish.py
+
+      - name: Save the tracker database (encrypted)
+        if: always()
+        run: |
+          cd state
+          for f in *.sqlite; do
+            sqlite3 "$f" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
+            zstd -q -T0 -10 -f "$f" -o "$f.zst"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_KEY -in "$f.zst" -out "$f.zst.enc"
+          done
+          ls -la *.enc
+          gh release view tracker-state >/dev/null 2>&1 || \
+            gh release create tracker-state --title "Integrity tracker state" \
+              --notes "Encrypted working database for the integrity tracker. Updated daily by the workflow." --latest=false
+          gh release upload tracker-state *.sqlite.zst.enc --clobber
+
+      - name: Commit site data
+        run: |
+          git config user.name "integrity-tracker"
+          git config user.email "integrity-tracker@users.noreply.github.com"
+          git add data/integrity/*.json
+          git diff --cached --quiet || git commit -m "Integrity tracker: daily update"
+          git pull --rebase --autostash -q || true
+          git push
