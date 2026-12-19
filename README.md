@@ -1,0 +1,126 @@
+# Integrity tracker
+
+Tracks corrections, retractions and expressions of concern on social-science
+and psychology papers, and flags papers that change after publication with no
+notice. Runs once a day as a GitHub Action (`.github/workflows/integrity-tracker.yml`).
+The site's `integrity.html` (in the private site repo) reads the files in
+`data/integrity/` from this repo.
+
+## One-time setup
+
+This repo is public so GitHub runs it free every day. Nothing private lives here:
+the working database is stored encrypted, and papers flagged for review open as
+issues in the private site repo, not here.
+
+1. Upload these files to the new public repo (including the hidden `.github` folder).
+2. Add three repository secrets (**Settings → Secrets and variables → Actions**):
+   - `OPENALEX_API_KEY`: your OpenAlex key.
+   - `STATE_KEY`: any long password you make up. It encrypts the database. Keep a
+     copy somewhere safe; if it's lost, the tracker starts over.
+   - `REVIEW_TOKEN`: a fine-grained GitHub token that can open issues in the private
+     site repo (see below). Without it the tracker still runs, but opens no review issues.
+   - Optional: `S2_API_KEY`, `DATA_GOV_KEY`, `COURTLISTENER_TOKEN`.
+3. **Settings → Actions → General → Workflow permissions → Read and write permissions.**
+4. **Actions → Integrity tracker → Run workflow.** After that it runs daily at 08:23 UTC.
+
+**Making the review token.** Profile picture → Settings → Developer settings →
+Personal access tokens → Fine-grained tokens → Generate new token. Repository access:
+"Only select repositories" → the private site repo. Permissions: Issues → Read and
+write. Copy the token into the `REVIEW_TOKEN` secret here.
+
+## What each daily run does
+
+| Step | Script | Time budget |
+| --- | --- | --- |
+| Announced notices from Crossref and Retraction Watch (corrections, retractions, withdrawals, removals, concerns) | `notices.py` | 30 min |
+| List of papers in scope from OpenAlex (about 10.8 million) | `scope.py` | 50 min |
+| Publisher metadata re-filed with Crossref, compared with the last copy | `metawatch.py` | 35 + 35 min |
+| Full text of widely cited open-access papers, in rotation; prominent papers and repeat-retraction authors' papers weekly | `textwatch.py` | 60 min |
+| Archived versions in the Wayback Machine, screened by fingerprint, then compared (finds changes already made) | `history.py` | 60 min |
+| Who funded corrected and retracted papers (Crossref funder records plus OpenAlex) | `funding.py` | 10 min |
+| Prominent papers and authors (citations, author h-index) | `prominence.py` | 15 min |
+| Authors with two or more retractions; their other papers go to the front of the checks | `people.py` | 10 min |
+| What each correction notice says (results, authorship, admin, unread) | `noticetext.py` | 15 min |
+| Withdrawn and removed papers, papers republished after retraction, watched pages that disappear | `vanish.py` | 25 min |
+| Where retracted papers travelled: citing sentences (Semantic Scholar), Federal Register, court opinions, congressional documents, news | `downstream.py` | 20 min |
+| Site data and review issues | `publish.py` | a few min |
+
+Work left over is picked up the next day. Expected ramp-up:
+- the notices fill in on the first one or two runs;
+- the full list of papers in scope takes about a week;
+- a first metadata version for every paper takes about two weeks;
+- a first full-text pass takes about a month.
+
+The working database (four SQLite files) is kept, encrypted, as files on a release called
+`tracker-state`, not in the repo. Don't delete that release, or the tracker
+starts over.
+
+## Reviewing flags
+
+Each new candidate of severity 2 or 3 opens an issue in the private site repo, labelled
+`integrity-candidate`, with what changed and links to the archived copies.
+
+- Add the label **`approved`** to publish it on the site.
+- Add **`rejected`** to drop it.
+
+Nothing appears on the site without `approved`.
+
+## Costs and limits
+
+- **GitHub Actions minutes.** Free and unlimited, because this repo is public.
+- **OpenAlex.** OpenAlex lists a small per-request price. One full pass over the
+  scope is about 54,000 requests, spread across several days.
+- **Full-text checks.** Only open-access PDFs can be checked. Some publishers
+  block automated downloads, and those papers are skipped after three failures.
+- **What a flag means.** A flag records that a paper changed without a notice.
+  It doesn't say who changed it or why, and some silent fixes are benign.
+
+## How change types are used
+
+Each flag carries a type (numbers, wording, authors, references, file
+replaced, copy removed). The type only orders the review queue. It never
+removes a flag: a change to numbers, authors or references is always flagged,
+whatever else changed with it, and a file swapped for a very different one is
+logged as a replacement rather than skipped. Comparisons run on normalized
+text, so re-typesetting a file can't hide a changed number. Prominent papers
+are checked first and rechecked weekly, and their review issues are marked
+[PROMINENT].
+
+## Optional keys for the downstream step
+
+Add any of these as repository secrets (Settings > Secrets and variables > Actions). Each is free; without one, that source is skipped.
+
+- `S2_API_KEY`: a Semantic Scholar API key, for faster citation-sentence lookups (works without, slowly).
+- `COURTLISTENER_TOKEN`: a CourtListener API token, for court opinions.
+- `DATA_GOV_KEY`: an api.data.gov key, for congressional hearings and reports (GovInfo).
+
+Federal Register and GDELT need no key. GDELT allows one request every five seconds, so only the most-cited papers are checked for news. Every policy, court or news match is a candidate until a person confirms the document relies on the paper.
+
+## Comparing like with like
+
+- **Funders** (`funders_adj.py`, run by `publish.py`): each funder's retractions
+  are compared with papers of the same field, period (2005-14, 2015-19,
+  2020-25) and countries. Raw rates mostly reflect where and when a funder's
+  papers come from; the like-for-like ratio is the one to quote.
+- **Correction rate**: a second line leaves out batches (one journal correcting
+  15 or more older papers in a month, usually licence, funding or declaration
+  sweeps). Batches stay in every count; the line shows the underlying trend.
+- **Retraction reasons**: "fabrication or misconduct" holds only notices that
+  say so outright. "Concerns about data" and "unreliable results" are their own
+  group, so a concern is never reported as a proven fabrication.
+- **Self-referential notices**: some publishers mark a retracted paper as its
+  own notice, dated with the paper's publication date. These are left undated.
+- **Retractions Report**: an up or down arrow appears only when the change from
+  the previous 30 days is larger than chance (exact test, p < 0.05).
+
+## Past changes from Crossref's yearly copies
+
+`snapshot_diff.py` compares Crossref's yearly public data files to find
+metadata changes going back to 2020. It runs once on a rented machine; see
+`SNAPSHOTS.md`.
+
+## Retractions Report
+
+`report.py` builds the data for the Retractions Report (last 30 days, with
+the prominent cases and federal funding). The GIF template lives outside the
+site, in the report kit.
