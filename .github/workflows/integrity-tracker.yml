@@ -175,6 +175,7 @@ jobs:
         working-directory: tracker
         env: { TRACKER_STATE: ../state, TRACKER_SITE_DATA: ../data/integrity }
         run: python publish.py
+        continue-on-error: true
         timeout-minutes: 30
 
       - name: Save the tracker database (encrypted)
