@@ -227,8 +227,7 @@ def classify_unknown_targets(c, b, workers=4):
 
 def run(minutes):
     c = db()
-    if not kv_get(c, "notices_since"):
-        minutes = max(minutes, 150)  # first run: give the full backlog more time
+    # The first full backlog takes more than one run; each run picks up where the last stopped.
     b = Budget(minutes)
     pull_retraction_watch(c)
     pull_crossref(c, b)

@@ -406,8 +406,31 @@ def prominent(c):
     return {"yearly": sorted(yearly.values(), key=lambda x: x["year"]), "recent": cases[:25]}
 
 
+PREV = {}
+
+
+def safe(name, fn, *args):
+    """Build one section; if it fails (e.g. the database is still filling in), keep the last published version."""
+    try:
+        return fn(*args)
+    except Exception as e:
+        log(f"publish: section {name} failed ({type(e).__name__}: {e}); keeping the last published version")
+        return PREV.get(name) if name != "funders_adjusted" else (PREV.get("funders") or {}).get("adjusted")
+
+
 def run():
+    global PREV
+    try:
+        with open(os.path.join(SITE_DATA, "summary.json")) as f:
+            PREV = json.load(f)
+    except Exception:
+        PREV = {}
     c = db()
+    papers = c.execute("SELECT COUNT(*) FROM scope").fetchone()[0]
+    prev_papers = ((PREV.get("scope") or {}).get("papers")) or 0
+    if prev_papers and papers < 0.9 * prev_papers:
+        log(f"publish: database still building ({papers} of about {prev_papers} papers in scope); keeping the published site data")
+        return
     sync_issues(c)
     os.makedirs(SITE_DATA, exist_ok=True)
     monthly, yearly = series(c)
@@ -438,16 +461,17 @@ def run():
                    "announced": q("SELECT COUNT(*) FROM changes WHERE status='announced'")},
         "notices": {"yearly": yearly, "monthly": monthly[-48:], "journals_12m": journals, "recent": recent,
                     "rate": rates(c, papers_by_year(c))},
-        "retractions": retraction_detail(c),
-        "funders": funder_rates(c),
-        "federal": federal(c),
-        "prominent": prominent(c),
-        "vanishing": insights.vanishing(c),
-        "publishers": insights.publishers(c),
-        "correction_content": insights.correction_content(c),
-        "repeat_authors": insights.repeat_authors(c),
+        "retractions": safe("retractions", retraction_detail, c),
+        "funders": safe("funders", funder_rates, c),
+        "federal": safe("federal", federal, c),
+        "prominent": safe("prominent", prominent, c),
+        "vanishing": safe("vanishing", insights.vanishing, c),
+        "publishers": safe("publishers", insights.publishers, c),
+        "correction_content": safe("correction_content", insights.correction_content, c),
+        "repeat_authors": safe("repeat_authors", insights.repeat_authors, c),
     }
-    summary["funders"]["adjusted"] = funders_adj.run(c, summary["funders"]) if summary["funders"] else None
+    if summary["funders"] and "adjusted" not in summary["funders"]:
+        summary["funders"]["adjusted"] = safe("funders_adjusted", funders_adj.run, c, summary["funders"])
     flags = [{"doi": doi, "title": t, "journal": j, "where": KIND_LABEL.get(k, k), "detected": d[:10],
               "severity": sev, "summary": s, "detail": json.loads(det or "{}"), "evidence": json.loads(ev or "{}")}
              for doi, t, j, k, d, sev, s, det, ev in c.execute("""

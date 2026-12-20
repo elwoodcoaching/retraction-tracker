@@ -31,6 +31,18 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+DEADLINE = None  # set by Budget: no request or retry wait runs past the current step's time
+
+
+def _left():
+    return None if DEADLINE is None else DEADLINE - time.time()
+
+
+def _nap(sec):
+    left = _left()
+    time.sleep(max(0, min(sec, left - 3)) if left is not None else sec)
+
+
 def get(url, params=None, headers=None, timeout=90, tries=6, raw=False, method="GET", body=None):
     """GET a URL and return parsed JSON (or bytes when raw=True).
 
@@ -43,7 +55,12 @@ def get(url, params=None, headers=None, timeout=90, tries=6, raw=False, method="
         h.update(headers)
     delay = 3
     for attempt in range(tries):
+        left = _left()
+        if left is not None and left < 5:
+            return None  # this step's time is up: stop asking, let the step save and exit
         try:
+            if left is not None:
+                timeout = max(5, min(timeout, left - 2))
             data = json.dumps(body).encode() if body is not None else None
             req = urllib.request.Request(url, headers=h, data=data, method=method)
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -55,14 +72,14 @@ def get(url, params=None, headers=None, timeout=90, tries=6, raw=False, method="
             # OpenAlex answers 403 when a client goes over its rate, so retry it there.
             if e.code in (429, 500, 502, 503, 504) or (e.code == 403 and "api.openalex.org" in url):
                 wait = e.headers.get("Retry-After")
-                time.sleep(float(wait) if wait and wait.isdigit() else delay)
+                _nap(float(wait) if wait and wait.isdigit() else delay)
                 delay = min(delay * 2, 120)
                 continue
             if e.code in (400, 401, 403, 410, 451):
                 return None
-            time.sleep(delay)
+            _nap(delay)
         except Exception:
-            time.sleep(delay)
+            _nap(delay)
             delay = min(delay * 2, 120)
     return None
 
@@ -264,7 +281,9 @@ class Budget:
     """Stop a step after a set number of minutes so the daily run fits in its job."""
 
     def __init__(self, minutes):
+        global DEADLINE
         self.end = time.time() + 60 * float(minutes)
+        DEADLINE = self.end if DEADLINE is None else min(DEADLINE, self.end)
 
     def left(self):
         return time.time() < self.end
