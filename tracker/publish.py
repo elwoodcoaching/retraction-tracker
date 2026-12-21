@@ -28,7 +28,8 @@ else:
     REPO = os.environ.get("GITHUB_REPOSITORY")
     TOKEN = os.environ.get("GITHUB_TOKEN")
 MAX_NEW_ISSUES = int(os.environ.get("TRACKER_MAX_ISSUES", "25"))
-KIND_LABEL = {"metadata": "Publisher metadata", "fulltext": "Full text", "history": "Full text, against an archived copy"}
+KIND_LABEL = {"metadata": "Publisher metadata", "fulltext": "Full text", "history": "Full text, against an archived copy",
+              "doi": "DOI record", "page": "Paper's web page", "data": "Linked data and supplements", "vanished": "Paper's web page"}
 
 
 def gh(method, path, body=None):
@@ -409,6 +410,49 @@ def prominent(c):
 PREV = {}
 
 
+DOMAIN_ORDER = ["Social Sciences", "Health Sciences", "Life Sciences", "Physical Sciences"]
+KGROUP = {"Retraction": "retractions", "Partial retraction": "retractions", "Concern": "concerns",
+          "Withdrawal": "withdrawals", "Removal": "withdrawals", "Correction": "corrections"}
+
+
+def all_fields(c):
+    """Notices of the past year in every field, by OpenAlex domain, for the all-fields board and counts.
+    Papers in the deep-tracking scope (social science, psychology) count as Social Sciences."""
+    since = (datetime.date.today() - datetime.timedelta(days=366)).isoformat()
+    rows = c.execute("""
+        SELECT n.date, n.kind, n.target_doi, 'Social Sciences', t.title, j.name, s.cites FROM notices n
+          JOIN scope s ON s.doi=n.target_doi LEFT JOIN titles t ON t.doi=n.target_doi LEFT JOIN src j ON j.src=s.src
+          WHERE n.date >= ? AND n.date <= date('now')
+        UNION ALL
+        SELECT n.date, n.kind, n.target_doi, f.domain, f.title, COALESCE(NULLIF(f.journal,''), n.journal), f.cites FROM notices n
+          JOIN nfield f ON f.doi=n.target_doi WHERE n.date >= ? AND n.date <= date('now') AND f.domain IS NOT NULL""",
+                     (since, since)).fetchall()
+    today_ = datetime.date.today()
+    windows = {"day": 1, "week": 7, "month": 30, "year": 365}
+    counts, recent = {}, {}
+    for dom in ["All"] + DOMAIN_ORDER:
+        sel = [r for r in rows if dom == "All" or r[3] == dom]
+        cnt = {}
+        for g in ("retractions", "concerns", "withdrawals", "corrections"):
+            cnt[g] = {}
+            for w, days in windows.items():
+                cut = (today_ - datetime.timedelta(days=days)).isoformat()
+                cnt[g][w] = len({r[2] for r in sel if KGROUP.get(r[1]) == g and r[0] > cut})
+        counts[dom] = cnt
+        sel.sort(key=lambda r: (r[0], r[1] != "Correction", r[6] or 0), reverse=True)
+        keep = [r for r in sel if r[1] != "Correction"][:30] + [r for r in sel if r[1] == "Correction"][:15]
+        keep.sort(key=lambda r: r[0], reverse=True)
+        recent[dom] = keep
+    need = {r[2] for v in recent.values() for r in v if not r[4]}
+    if need:
+        ensure_titles(c, list(need))
+    tt = {d: t for d, t in c.execute("SELECT doi, title FROM titles WHERE doi IN (%s)" % ",".join("?" * len(need)), list(need))} if need else {}
+    out = {k: [{"date": d, "kind": kd, "doi": doi, "domain": dm, "title": t or tt.get(doi, ""), "journal": j or ""}
+               for d, kd, doi, dm, t, j, _ in v] for k, v in recent.items()}
+    return {"domains": DOMAIN_ORDER, "counts": counts, "recent": out,
+            "tagged": c.execute("SELECT COUNT(*) FROM nfield WHERE domain IS NOT NULL").fetchone()[0]}
+
+
 def safe(name, fn, *args):
     """Build one section; if it fails (e.g. the database is still filling in), keep the last published version."""
     try:
@@ -448,6 +492,12 @@ def run():
         LEFT JOIN titles t ON t.doi=n.target_doi LEFT JOIN src j ON j.src=s.src
         WHERE n.date <= date('now') ORDER BY n.date DESC LIMIT 40""")]
     q = lambda sql: c.execute(sql).fetchone()[0]
+
+    def qs(sql):  # tables a newer step creates may not exist yet on an older database
+        try:
+            return c.execute(sql).fetchone()[0]
+        except Exception:
+            return 0
     summary = {
         "updated": now_iso(),
         "scope": {"papers": q("SELECT COUNT(*) FROM scope"),
@@ -455,7 +505,11 @@ def run():
         "watch": {"metadata_baselined": q("SELECT COUNT(*) FROM meta_fp WHERE deposited!='none'"),
                   "text_tier": q("SELECT COUNT(*) FROM scope WHERE oa_pdf IS NOT NULL"),
                   "text_fingerprinted": q("SELECT COUNT(*) FROM text_fp WHERE minhash IS NOT NULL"),
-                  "history_compared": q("SELECT COUNT(*) FROM text_fp WHERE wayback_checked IS NOT NULL")},
+                  "history_compared": q("SELECT COUNT(*) FROM text_fp WHERE wayback_checked IS NOT NULL"),
+                  "doi_records": qs("SELECT COUNT(*) FROM pw_handle WHERE state='ok'"),
+                  "pages_baselined": qs("SELECT COUNT(*) FROM pw_page WHERE title_h IS NOT NULL"),
+                  "pages_archived": qs("SELECT COUNT(*) FROM pw_page WHERE archived IS NOT NULL"),
+                  "datasets": qs("SELECT COUNT(*) FROM pw_data WHERE state IS NOT NULL")},
         "review": {s: q(f"SELECT COUNT(*) FROM changes WHERE status='{s}' AND severity>=2")
                    for s in ("new", "in review", "approved", "rejected")} | {
                    "announced": q("SELECT COUNT(*) FROM changes WHERE status='announced'")},
@@ -469,6 +523,7 @@ def run():
         "publishers": safe("publishers", insights.publishers, c),
         "correction_content": safe("correction_content", insights.correction_content, c),
         "repeat_authors": safe("repeat_authors", insights.repeat_authors, c),
+        "all_fields": safe("all_fields", all_fields, c),
     }
     if summary["funders"] and "adjusted" not in summary["funders"]:
         summary["funders"]["adjusted"] = safe("funders_adjusted", funders_adj.run, c, summary["funders"])

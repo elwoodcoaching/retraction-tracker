@@ -178,8 +178,15 @@ def pull_retraction_watch(c, force=False):
     log(f"notices: Retraction Watch rows {len(rows)}")
 
 
+_DOI_OK = __import__("re").compile(r"^10\.\d{4,9}/\S+$")
+
+
 def _lookup(chunk):
-    return chunk, openalex("works", filter="doi:" + "|".join(chunk),
+    # One malformed DOI (say "10.1/x") makes OpenAlex return nothing for the whole batch, so leave those out.
+    ok = [d for d in chunk if _DOI_OK.match(d)]
+    if not ok:
+        return chunk, {"results": []}
+    return chunk, openalex("works", filter="doi:" + "|".join(ok),
                            select="doi,title,publication_year,cited_by_count,primary_topic,primary_location,type",
                            **{"per-page": "50"})
 
@@ -216,6 +223,7 @@ def classify_unknown_targets(c, b, workers=4):
                         c.execute("INSERT OR IGNORE INTO titles VALUES(?,?)", (doi, (w.get("title") or "")[:400]))
                     else:
                         c.execute("INSERT OR IGNORE INTO outscope VALUES(?)", (doi,))
+                        c.execute("INSERT OR REPLACE INTO nfield VALUES(?,?,?,?,?,?,?)", _nf_row(w))
                 for doi in set(chunk) - found:
                     c.execute("INSERT OR IGNORE INTO outscope VALUES(?)", (doi,))
                 done += len(chunk)
@@ -225,6 +233,44 @@ def classify_unknown_targets(c, b, workers=4):
     log(f"notices: classified {done} amended papers this run")
 
 
+def _nf_row(w):
+    pt = w.get("primary_topic") or {}
+    src = (w.get("primary_location") or {}).get("source") or {}
+    return (norm_doi(w.get("doi")), (pt.get("field") or {}).get("display_name"), (pt.get("domain") or {}).get("display_name"),
+            w.get("publication_year"), w.get("cited_by_count") or 0, (w.get("title") or "")[:400], (src.get("display_name") or "")[:200])
+
+
+def fill_recent_fields(c, b, days=400, workers=4):
+    """Record field and domain for every paper named in a notice of the past `days`, in any field,
+    so the site can show all fields. Papers in scope are social science or psychology already."""
+    import concurrent.futures as cf
+    import datetime as _dt
+    since = (_dt.date.today() - _dt.timedelta(days=days)).isoformat()
+    todo = [r[0] for r in c.execute("""SELECT DISTINCT target_doi FROM notices WHERE date >= ?
+        AND target_doi NOT IN (SELECT doi FROM scope)
+        AND target_doi NOT IN (SELECT doi FROM nfield WHERE domain IS NOT NULL)""", (since,))]
+    log(f"notices: {len(todo)} recent amended papers to tag with a field")
+    chunks = [todo[i:i + 50] for i in range(0, len(todo), 50)]
+    done = 0
+    with cf.ThreadPoolExecutor(workers) as ex:
+        for start in range(0, len(chunks), workers * 10):
+            if not b.left():
+                break
+            for chunk, d in ex.map(_lookup, chunks[start:start + workers * 10]):
+                if d is None:
+                    continue
+                found = set()
+                for w in d.get("results", []):
+                    r = _nf_row(w)
+                    found.add(r[0])
+                    c.execute("INSERT OR REPLACE INTO nfield VALUES(?,?,?,?,?,?,?)", r)
+                for doi in set(chunk) - found:  # not in OpenAlex yet: asked again on later runs
+                    c.execute("INSERT OR IGNORE INTO nfield VALUES(?,NULL,NULL,NULL,0,'','')", (doi,))
+                done += len(chunk)
+            c.commit()
+    log(f"notices: tagged {done} recent amended papers with a field")
+
+
 def run(minutes):
     c = db()
     # The first full backlog takes more than one run; each run picks up where the last stopped.
@@ -232,6 +278,7 @@ def run(minutes):
     pull_retraction_watch(c)
     pull_crossref(c, b)
     classify_unknown_targets(c, b)
+    fill_recent_fields(c, b)
 
 
 if __name__ == "__main__":

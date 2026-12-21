@@ -158,6 +158,9 @@ CREATE TABLE IF NOT EXISTS main.rw(target_doi TEXT, nature TEXT, date TEXT, reas
 CREATE INDEX IF NOT EXISTS main.rw_doi ON rw(target_doi);
 -- Papers named in notices that turned out to be outside scope.
 CREATE TABLE IF NOT EXISTS main.outscope(doi TEXT PRIMARY KEY) WITHOUT ROWID;
+-- Field and domain of papers named in recent notices, in every field (for the all-fields board and counts).
+CREATE TABLE IF NOT EXISTS main.nfield(doi TEXT PRIMARY KEY, field TEXT, domain TEXT, year INTEGER,
+  cites INTEGER, title TEXT, journal TEXT) WITHOUT ROWID;
 -- Last seen Crossref metadata fingerprint for each paper.
 CREATE TABLE IF NOT EXISTS mf.meta_fp(
   doi TEXT PRIMARY KEY, deposited TEXT, seen TEXT,
@@ -283,7 +286,9 @@ class Budget:
     def __init__(self, minutes):
         global DEADLINE
         self.end = time.time() + 60 * float(minutes)
-        DEADLINE = self.end if DEADLINE is None else min(DEADLINE, self.end)
+        DEADLINE = self.end  # the budget in use sets how long any one request may wait
 
     def left(self):
+        global DEADLINE
+        DEADLINE = self.end  # a step that switches between budgets keeps the right one active
         return time.time() < self.end
