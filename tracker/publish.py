@@ -428,6 +428,15 @@ def all_fields(c):
           JOIN nfield f ON f.doi=n.target_doi WHERE n.date >= ? AND n.date <= date('now') AND f.domain IS NOT NULL""",
                      (since, since)).fetchall()
     today_ = datetime.date.today()
+    # Only publish once nearly every paper in the past month's notices has a field; until then the page
+    # keeps its social-science board rather than showing partial counts as if they were complete.
+    m = (today_ - datetime.timedelta(days=30)).isoformat()
+    named, tagged = c.execute("""SELECT COUNT(*), SUM(d IN (SELECT doi FROM scope) OR d IN
+        (SELECT doi FROM nfield WHERE domain IS NOT NULL)) FROM (SELECT DISTINCT target_doi d FROM notices
+        WHERE date > ? AND date <= date('now'))""", (m,)).fetchone()
+    if not named or (tagged or 0) < 0.85 * named:
+        log(f"publish: all-fields board waiting ({tagged or 0} of {named} recent papers have a field)")
+        return None
     windows = {"day": 1, "week": 7, "month": 30, "year": 365}
     counts, recent = {}, {}
     for dom in ["All"] + DOMAIN_ORDER:

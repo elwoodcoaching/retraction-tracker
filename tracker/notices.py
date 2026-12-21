@@ -246,9 +246,10 @@ def fill_recent_fields(c, b, days=400, workers=4):
     import concurrent.futures as cf
     import datetime as _dt
     since = (_dt.date.today() - _dt.timedelta(days=days)).isoformat()
-    todo = [r[0] for r in c.execute("""SELECT DISTINCT target_doi FROM notices WHERE date >= ?
+    todo = [r[0] for r in c.execute("""SELECT target_doi FROM notices WHERE date >= ? AND date <= date('now', '+1 day')
         AND target_doi NOT IN (SELECT doi FROM scope)
-        AND target_doi NOT IN (SELECT doi FROM nfield WHERE domain IS NOT NULL)""", (since,))]
+        AND target_doi NOT IN (SELECT doi FROM nfield WHERE domain IS NOT NULL)
+        GROUP BY target_doi ORDER BY MAX(date) DESC""", (since,))]
     log(f"notices: {len(todo)} recent amended papers to tag with a field")
     chunks = [todo[i:i + 50] for i in range(0, len(todo), 50)]
     done = 0
@@ -274,11 +275,14 @@ def fill_recent_fields(c, b, days=400, workers=4):
 def run(minutes):
     c = db()
     # The first full backlog takes more than one run; each run picks up where the last stopped.
-    b = Budget(minutes)
+    # Tagging recent papers with a field has its own allowance, ahead of the long backlog, so the
+    # all-fields board is never starved by it.
+    tag = min(7, minutes * 0.35)
+    b = Budget(minutes - tag)
     pull_retraction_watch(c)
     pull_crossref(c, b)
+    fill_recent_fields(c, Budget(tag))
     classify_unknown_targets(c, b)
-    fill_recent_fields(c, b)
 
 
 if __name__ == "__main__":
