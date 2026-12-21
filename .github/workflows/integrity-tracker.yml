@@ -160,6 +160,15 @@ jobs:
         continue-on-error: true
         timeout-minutes: 18
 
+      - name: Quiet removals (DOI records, paper pages, PDFs, linked data)
+        working-directory: tracker
+        env:
+          TRACKER_STATE: ../state
+          WAYBACK_KEYS: ${{ secrets.WAYBACK_KEYS }}
+        run: python pagewatch.py 24
+        continue-on-error: true
+        timeout-minutes: 30
+
       - name: Where retracted papers travelled (citation sentences, federal documents, courts, news)
         working-directory: tracker
         env:
