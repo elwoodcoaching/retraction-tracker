@@ -17,6 +17,7 @@ FEDERAL_IDS = set(json.load(open(os.path.join(os.path.dirname(os.path.abspath(__
 
 import funders_adj
 import insights
+import federal_rates
 from common import (FIELDS, RW_GROUPS, SCOPE_FILTER, SITE_DATA, db, ensure_titles, kv_get, kv_set, log,
                     now_iso, openalex, reason_group, today)
 
@@ -374,11 +375,16 @@ def federal(c):
         awards = [a for f in json.loads(fs) if f.get("id") in FEDERAL_IDS for a in (f.get("award") or [])][:4]
         cases.append({"doi": doi, "title": t[0] if t else None, "agencies": json.loads(fed), "awards": awards,
                       "cites": cites, "published": yr})
+    try:
+        rates_ = federal_rates.run(c)
+    except Exception as e:  # the rest of the section still publishes
+        log(f"federal rates failed: {e}")
+        rates_ = None
     total_ret = c.execute("""SELECT COUNT(DISTINCT d) FROM (SELECT target_doi d FROM notices WHERE kind='Retraction'
                              UNION SELECT target_doi FROM rw WHERE nature='Retraction') x JOIN scope s ON s.doi=x.d""").fetchone()[0]
     return {"agencies": sorted(by.values(), key=lambda x: -(x["retracted"] * 10 + x["corrected"])),
             "retracted_federal": sum(1 for r in rows if r[3]), "corrected_federal": sum(1 for r in rows if r[4]),
-            "retracted_total": total_ret, "cases": cases}
+            "retracted_total": total_ret, "cases": cases, "rates": rates_}
 
 
 def prominent(c):
@@ -413,6 +419,40 @@ PREV = {}
 DOMAIN_ORDER = ["Social Sciences", "Health Sciences", "Life Sciences", "Physical Sciences"]
 KGROUP = {"Retraction": "retractions", "Partial retraction": "retractions", "Concern": "concerns",
           "Withdrawal": "withdrawals", "Removal": "withdrawals", "Correction": "corrections"}
+
+
+def monthly_by_field(c, months=12):
+    """Corrections, retractions and expressions of concern per finished month, for every field and each domain.
+    Each correction notice counts once per paper; a retraction or concern counts once per paper, at its first date.
+    The page holds the older months in data/notices-by-field.json, counted the same way."""
+    t = datetime.date.today()
+    ym = []
+    y, m = t.year, t.month
+    for _ in range(months):
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+        ym.append(f"{y:04d}-{m:02d}")
+    ym.reverse()
+    dom = {d: v for d, v in c.execute("SELECT doi, domain FROM nfield WHERE domain IS NOT NULL")}
+    dom.update({d: "Social Sciences" for d, in c.execute("""SELECT s.doi FROM scope s WHERE s.doi IN
+        (SELECT target_doi FROM notices UNION SELECT target_doi FROM rw)""")})
+    out = {k: {x: [0, 0, 0] for x in ym} for k in ["All"] + DOMAIN_ORDER}
+
+    def add(doi, date, i):
+        x = (date or "")[:7]
+        if x in out["All"]:
+            out["All"][x][i] += 1
+            if dom.get(doi) in out:
+                out[dom[doi]][x][i] += 1
+    for doi, d in c.execute("SELECT DISTINCT target_doi, date FROM notices WHERE kind='Correction' AND date >= ?", (ym[0],)):
+        add(doi, d, 0)
+    for i, kind, nature in ((1, "Retraction", "Retraction"), (2, "Concern", "Expression of concern")):
+        for doi, d in c.execute("""SELECT target_doi, MIN(date) FROM (
+              SELECT target_doi, date FROM notices WHERE kind=? AND date IS NOT NULL
+              UNION ALL SELECT target_doi, date FROM rw WHERE nature=? AND date IS NOT NULL) GROUP BY target_doi""", (kind, nature)):
+            add(doi, d, i)
+    return {"months": ym, "fields": {k: [v[x] for x in ym] for k, v in out.items()}}
 
 
 def all_fields(c):
@@ -458,7 +498,7 @@ def all_fields(c):
     tt = {d: t for d, t in c.execute("SELECT doi, title FROM titles WHERE doi IN (%s)" % ",".join("?" * len(need)), list(need))} if need else {}
     out = {k: [{"date": d, "kind": kd, "doi": doi, "domain": dm, "title": t or tt.get(doi, ""), "journal": j or ""}
                for d, kd, doi, dm, t, j, _ in v] for k, v in recent.items()}
-    return {"domains": DOMAIN_ORDER, "counts": counts, "recent": out,
+    return {"domains": DOMAIN_ORDER, "counts": counts, "recent": out, "monthly": monthly_by_field(c),
             "tagged": c.execute("SELECT COUNT(*) FROM nfield WHERE domain IS NOT NULL").fetchone()[0]}
 
 
