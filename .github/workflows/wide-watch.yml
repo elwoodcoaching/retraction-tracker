@@ -1,0 +1,117 @@
+# Wide watch: page and DOI checks for quiet removals, in every field.
+# Separate from the main tracker: its own job, its own 6-hour limit, its own database.
+name: Wide watch
+
+on:
+  schedule:
+    - cron: "41 20 * * *"   # daily, 20:41 UTC, after the shadow watch
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wide-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+      STATE_KEY: ${{ secrets.STATE_KEY }}
+      # Review issues open in the private site repo, not here.
+      TRACKER_REVIEW_REPO: elwoodcoaching/AsturiasProject
+      TRACKER_REVIEW_TOKEN: ${{ secrets.REVIEW_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd sqlite3
+          pip install -q numpy
+
+      - name: Check the state key
+        run: |
+          if [ -z "$STATE_KEY" ]; then
+            echo "::error::Add a STATE_KEY secret (any long password). This repo is public, so the database is stored encrypted."
+            exit 1
+          fi
+
+      # If a saved database exists but can't be restored, stop here: carrying on
+      # would overwrite it with an empty one.
+      - name: Restore the wide-watch database
+        run: |
+          set -e
+          mkdir -p wide
+          if gh release view wide-state >/dev/null 2>&1; then
+            n=$(gh release view wide-state --json assets --jq '.assets | length')
+            if [ "$n" -ne 0 ] && [ "$n" -ne 4 ]; then
+              echo "::error::The saved database has $n of 4 files, so the last save was cut short. Not continuing, to avoid overwriting it."
+              exit 1
+            fi
+            if [ "$n" -gt 0 ]; then
+              gh release download wide-state --dir wide --pattern '*.enc' --clobber
+              for f in wide/*.enc; do
+                openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:STATE_KEY -in "$f" -out "${f%.enc}"
+                rm "$f"
+                zstd -d -q --rm "${f%.enc}"
+              done
+            fi
+          else
+            echo "First run: starting with an empty database."
+          fi
+          ls -la wide
+        timeout-minutes: 30
+
+      - name: Check pages and DOI records
+        working-directory: tracker
+        env:
+          TRACKER_STATE: ../wide
+          TRACKER_SITE_DATA: ../data/integrity
+          TRACKER_MAX_ISSUES: "15"
+          WAYBACK_KEYS: ${{ secrets.WAYBACK_KEYS }}
+        run: python widewatch.py 230
+        continue-on-error: true
+        timeout-minutes: 265
+
+      - name: Save the wide-watch database (encrypted)
+        run: |
+          set -e
+          cd wide
+          ls *.sqlite >/dev/null 2>&1 || { echo "No database yet, nothing to save."; exit 0; }
+          gh release view wide-state >/dev/null 2>&1 || \
+            gh release create wide-state --title "Wide watch state" \
+              --notes "Encrypted working database for the wide watch. Updated daily by the workflow." --latest=false
+          for f in *.sqlite; do
+            sqlite3 "$f" "SELECT COUNT(*) FROM sqlite_master;" >/dev/null   # rolls back anything a timeout cut off
+            zstd -q --rm -T0 -3 -f "$f" -o "$f.zst"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_KEY -in "$f.zst" -out "$f.zst.enc"
+            rm -f "$f.zst"
+          done
+          for i in 1 2 3; do
+            gh release upload wide-state *.sqlite.zst.enc --clobber && break
+            [ "$i" = 3 ] && exit 1
+            sleep 30
+          done
+          rm -f *.enc
+        timeout-minutes: 35
+
+      - name: Commit site data
+        timeout-minutes: 5
+        run: |
+          [ -f data/integrity/wide.json ] || { echo "Nothing to commit."; exit 0; }
+          git config user.name "wide-watch"
+          git config user.email "wide-watch@users.noreply.github.com"
+          git add data/integrity/wide.json
+          git diff --cached --quiet && exit 0
+          git commit -q -m "Wide watch: daily update"
+          for i in 1 2 3; do git pull -q --rebase && git push -q && exit 0; sleep 10; done
+          exit 1
