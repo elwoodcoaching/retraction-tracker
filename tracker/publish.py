@@ -499,6 +499,9 @@ def all_fields(c):
     out = {k: [{"date": d, "kind": kd, "doi": doi, "domain": dm, "title": t or tt.get(doi, ""), "journal": j or ""}
                for d, kd, doi, dm, t, j, _ in v] for k, v in recent.items()}
     return {"domains": DOMAIN_ORDER, "counts": counts, "recent": out, "monthly": monthly_by_field(c),
+            "batches": sorted((dict(v, notice=k) for k, v in (kv_get(c, "batches") or {}).items()
+                               if (v.get("registered") or "") >= since), key=lambda v: v["registered"], reverse=True)[:20],
+            "own_record_only": c.execute("SELECT COUNT(DISTINCT target_doi) FROM notices WHERE notice_doi=target_doi AND date>=?", (since,)).fetchone()[0],
             "tagged": c.execute("SELECT COUNT(*) FROM nfield WHERE domain IS NOT NULL").fetchone()[0]}
 
 
@@ -554,7 +557,7 @@ def run():
         "watch": {"metadata_baselined": q("SELECT COUNT(*) FROM meta_fp WHERE deposited!='none'"),
                   "text_tier": q("SELECT COUNT(*) FROM scope WHERE oa_pdf IS NOT NULL"),
                   "text_fingerprinted": q("SELECT COUNT(*) FROM text_fp WHERE minhash IS NOT NULL"),
-                  "history_compared": q("SELECT COUNT(*) FROM text_fp WHERE wayback_checked IS NOT NULL"),
+                  "history_compared": qs("SELECT COUNT(*) FROM cdx WHERE compared IS NOT NULL"),
                   "doi_records": qs("SELECT COUNT(*) FROM pw_handle WHERE state='ok'"),
                   "pages_baselined": qs("SELECT COUNT(*) FROM pw_page WHERE title_h IS NOT NULL"),
                   "pages_archived": qs("SELECT COUNT(*) FROM pw_page WHERE archived IS NOT NULL"),

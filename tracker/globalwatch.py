@@ -1,4 +1,4 @@
-"""Shadow watch, phase 1: every journal-article record in Crossref, every field.
+"""Shadow watch: every journal-article and conference-paper record in Crossref, every field.
 
 Publishers re-file metadata with Crossref every day (about 100,000 journal
 articles a day). For each re-filed record we keep a small fingerprint (hashes
@@ -40,13 +40,17 @@ WINDOWS = (("00:00:00", "05:59:59"), ("06:00:00", "11:59:59"), ("12:00:00", "17:
 MAX_NEW_ISSUES = int(os.environ.get("SHADOW_MAX_ISSUES", "15"))
 BULK = 40  # this many of one kind of change at one publisher in one day = a platform-wide re-filing, not a quiet edit
 SELECT = "DOI,title,abstract,author,references-count,updated-by,deposited,created,resource,license,publisher,container-title"
-MARK = re.compile(r"^\s*(retracted|retraction|withdrawn|removed|expression of concern)\b", re.I)
+GRACE = 60  # days to wait for a separate notice before a marked paper is sent for review
+BARE = re.compile(r"^[\W_]*(withdrawn|retracted|removed)[\W_]*(abstract)?[\W_\d]*$", re.I)  # pulled meeting abstracts
+MARK = re.compile(r"^[\W_]*(retracted|retraction|withdrawn|removed|temporary removal|expression of concern)\b", re.I)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS cand(
   id INTEGER PRIMARY KEY, doi TEXT, day TEXT, detected TEXT, sev INTEGER, kinds TEXT,
   detail TEXT, publisher TEXT, journal TEXT, status TEXT, issue INTEGER, UNIQUE(doi, day));
+CREATE TABLE IF NOT EXISTS marks(
+  doi TEXT PRIMARY KEY, first_seen TEXT, publisher TEXT, journal TEXT, title TEXT, checked TEXT, notice INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS stats(day TEXT PRIMARY KEY, records INTEGER, first_seen INTEGER,
   compared INTEGER, changed INTEGER, announced INTEGER, bulk INTEGER, kinds TEXT);
 """
@@ -110,7 +114,8 @@ def fingerprint(it):
         ft=h32(loose(title)), fa=h32(loose(abstract)) if abstract else 0, fau=h32("|".join(authors)),
         na=len(authors), nr=it.get("references-count") or 0, host=h32(host) if host else 0,
         lic=h32("|".join(lic)) if lic else 0, mark=1 if MARK.match(title) else 0,
-        upd=len(it.get("updated-by") or []),
+        # Only separate notices count. A paper listed as its own notice (Elsevier's usual practice) has announced nothing.
+        upd=sum(norm_doi(u.get("DOI")) != norm_doi(it["DOI"]) for u in it.get("updated-by") or []),
         _title=title, _authors=[clean(f"{a.get('given') or ''} {a.get('family') or a.get('name') or ''}")
                                 for a in (it.get("author") or [])[:25]],
         _abstract=abstract[:1500], _host=host, _lic=lic,
@@ -178,7 +183,7 @@ def walk_day(c, b, day, live):
         if not b.left():
             return False
         lo, hi = WINDOWS[w]
-        d = crossref("works", filter=f"from-deposit-date:{day}T{lo},until-deposit-date:{day}T{hi},type:journal-article",
+        d = crossref("works", filter=f"from-deposit-date:{day}T{lo},until-deposit-date:{day}T{hi},type:journal-article,type:proceedings-article",
                      rows="1000", cursor=cur, select=SELECT)
         if not d:
             if resumed and b.left():
@@ -223,6 +228,21 @@ def handle(c, st, fp, live):
     sev, kinds, detail = compare(old, fp)
     if not kinds:
         return
+    newly_marked = fp["mark"] and not old[COLS.index("mark")] and not fp["upd"]
+    if newly_marked and BARE.match(fp["_title"]):
+        k = "meeting abstract withdrawn (routine)"
+        st["changed"] += 1
+        st["kinds"][k] = st["kinds"].get(k, 0) + 1
+        return
+    if newly_marked:
+        # Marked on its own record with no separate notice. Usually one follows within weeks, so it is logged now
+        # and sent for review only if there is still nothing after GRACE days (see overdue()).
+        c.execute("INSERT OR IGNORE INTO marks(doi,first_seen,publisher,journal,title) VALUES(?,?,?,?,?)",
+                  (fp["doi"], now_iso()[:10], fp["_publisher"], fp["_journal"], fp["_title"][:400]))
+        st["changed"] += 1
+        k = "marked on its own record only"
+        st["kinds"][k] = st["kinds"].get(k, 0) + 1
+        return
     before = old[COLS.index("upd")] or 0
     # A new notice explains the change; so does any notice when the only news is a RETRACTED label.
     announced = fp["upd"] > before or (fp["upd"] > 0 and fp["mark"])
@@ -234,6 +254,24 @@ def handle(c, st, fp, live):
         if fp["upd"]:
             detail["earlier_notices"] = fp["upd"]
         st["rows"].append([fp["doi"], sev, kinds, detail, fp["_publisher"], fp["_journal"]])
+
+
+def overdue(c, limit=300):
+    """Papers marked GRACE days ago: is there a separate notice yet? If not, that is a retraction nobody announced."""
+    cut = (datetime.date.today() - datetime.timedelta(days=GRACE)).isoformat()
+    for doi, first, pub, jr, title in c.execute("""SELECT doi, first_seen, publisher, journal, title FROM marks
+            WHERE checked IS NULL AND first_seen<=? ORDER BY first_seen LIMIT ?""", (cut, limit)).fetchall():
+        d = crossref("works/" + urllib.parse.quote(doi, safe="/"))
+        if not d:
+            continue
+        fp = fingerprint(d["message"])
+        c.execute("UPDATE marks SET checked=?, notice=? WHERE doi=?", (now_iso()[:10], int(fp["upd"] > 0), doi))
+        if not fp["upd"] and fp["mark"]:
+            c.execute("""INSERT OR IGNORE INTO cand(doi,day,detected,sev,kinds,detail,publisher,journal,status)
+                         VALUES(?,?,?,?,?,?,?,?,'new')""",
+                      (doi, first, now_iso(), 3, json.dumps([f"retracted or withdrawn with no separate notice after {GRACE} days"]),
+                       json.dumps({"title_after": title, "marked_on": first}), pub, jr))
+    c.commit()
 
 
 def finish_day(c, day, st):
@@ -376,6 +414,9 @@ def publish_site(c):
            "kinds_30d": kinds,
            "review": {s: c.execute("SELECT COUNT(*) FROM cand WHERE status=?", (s,)).fetchone()[0]
                       for s in ("new", "in review", "approved", "rejected")},
+           "own_record_marks": {"since_start": c.execute("SELECT COUNT(*) FROM marks").fetchone()[0],
+                                "last_30d": c.execute("SELECT COUNT(*) FROM marks WHERE first_seen>=?", (since,)).fetchone()[0],
+                                "never_announced": c.execute("SELECT COUNT(*) FROM marks WHERE checked IS NOT NULL AND notice=0").fetchone()[0]},
            "publishers_30d": pubs, "approved": approved}
     os.makedirs(SITE, exist_ok=True)
     with open(os.path.join(SITE, "shadow.json"), "w") as f:
@@ -389,7 +430,7 @@ def run(minutes):
     live(c, b)      # first, and usually minutes: the day's re-filings
     backfill(c, b)  # whatever time is left
     Budget(20)      # fresh allowance for the lookups and issues below
-    for step in (review, publish_site):
+    for step in (overdue, review, publish_site):
         try:
             step(c)
         except Exception as e:

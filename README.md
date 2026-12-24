@@ -1,8 +1,8 @@
 # Integrity tracker
 
-Tracks corrections, retractions and expressions of concern on social-science
-and psychology papers, and flags papers that change after publication with no
-notice. Runs once a day as a GitHub Action (`.github/workflows/integrity-tracker.yml`).
+Tracks corrections, retractions and expressions of concern in every field, and
+flags papers that change or disappear after publication with no notice. Full-text
+checks still cover social science and psychology only. Runs once a day as a GitHub Action (`.github/workflows/integrity-tracker.yml`).
 The site's `integrity.html` (in the private site repo) reads the files in
 `data/integrity/` from this repo.
 
@@ -54,6 +54,23 @@ Work left over is picked up the next day. Expected ramp-up:
 The working database (four SQLite files) is kept, encrypted, as files on a release called
 `tracker-state`, not in the repo. Don't delete that release, or the tracker
 starts over.
+
+## The three daily jobs
+
+| Job | Covers | Finds |
+| --- | --- | --- |
+| Integrity tracker | Notices in every field; text and page checks in social science and psychology | Announced retractions and corrections, quiet text edits |
+| Shadow watch (`globalwatch.py`) | Every journal article and conference paper in Crossref | Records quietly changed; papers marked retracted with no separate notice after 60 days |
+| Wide watch (`widewatch.py`) | Papers in the 200 journals with the most retractions, and the most-cited papers in every field | Pages, PDFs and DOI records that vanish or gain a label; pages already gone when first checked |
+
+**Papers marked on their own record.** Elsevier often labels a paper RETRACTED or WITHDRAWN on its own Crossref
+record, dated with the paper's publication date. These are dated by the linked notice if there is one, otherwise by
+the day the record was re-filed. `seed/marks.csv.gz` holds dates worked out for June to December 2026, and
+`seed/known_2026-12-20.txt.gz` lists papers already marked by then, which stay undated. Records titled only
+"WITHDRAWN" are pulled meeting abstracts and are not counted.
+
+**Batches.** A notice covering 20 or more papers is listed by the day it was registered, since a journal can announce
+one weeks earlier.
 
 ## Reviewing flags
 

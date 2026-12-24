@@ -435,6 +435,26 @@ def fetch_page(doi):
     return doi, st, code, final, p, pdf_state
 
 
+def already_gone(c, doi, code, now):
+    """The page was missing the first time we looked, so it went before the tracker existed. Confirm it on a second
+    check, then look for an archived copy: that proves the paper was once there, and is how old removals are found."""
+    r = c.execute("SELECT strikes, first_bad, checked, first_seen FROM pw_page WHERE doi=?", (doi,)).fetchone()
+    strikes, first_bad, last, first_seen = r if r else (0, None, None, now)
+    if strikes == 0 or days_since(last) >= CONFIRM_GAP_DAYS:
+        strikes += 1
+    first_bad = first_bad or now
+    c.execute("""INSERT OR REPLACE INTO pw_page(doi,checked,first_seen,status,state,strikes,first_bad)
+                 VALUES(?,?,?,?,'missing-at-start',?,?)""", (doi, now, first_seen or now, code, strikes, first_bad))
+    if strikes < 2 or already(c, doi, "gone-before") or has_notice(c, doi):
+        return
+    h_ = c.execute("SELECT url FROM pw_handle WHERE doi=?", (doi,)).fetchone()
+    copy = (h_ and h_[0] and wayback_recent(h_[0], 36500)) or wayback_recent(f"https://doi.org/{doi}", 36500)
+    log_change(c, doi, "page", 3 if copy else 1,
+               "Paper's page was already gone when first checked" + (", but an archived copy exists" if copy else ""),
+               {"page_status": code, "first_seen_missing": first_bad, "checks": strikes},
+               {"doi_link": f"https://doi.org/{doi}", "archived_copy": copy}, "gone-before")
+
+
 def run_pages(c, b, per_run=6000, workers=6):
     todo = due(c, "pw_page", per_run)
     log(f"pagewatch: {len(todo)} paper pages due")
@@ -456,8 +476,7 @@ def run_pages(c, b, per_run=6000, workers=6):
                 if prev is None or prev[1] is None:
                     # First proper look: baseline it, and make sure a public copy exists.
                     if gone:
-                        c.execute("""INSERT OR REPLACE INTO pw_page(doi,checked,first_seen,status,state) VALUES(?,?,?,?,?)""",
-                                  (doi, now, now, code, "missing-at-start"))
+                        already_gone(c, doi, code, now)
                         continue
                     arch = None  # filled in by run_archive, so archiving never slows the page checks
                     c.execute("""INSERT OR REPLACE INTO pw_page(doi,checked,first_seen,status,state,final_url,title,title_h,

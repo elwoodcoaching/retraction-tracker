@@ -9,7 +9,12 @@ Two sources:
 Each daily run asks Crossref only for notices indexed since the last run.
 """
 import csv
+import datetime
+import glob
+import gzip
 import io
+import os
+import re
 import sys
 import time
 
@@ -67,29 +72,132 @@ def _notice_date(it, upd):
     return best
 
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+SELECT = "DOI,update-to,updated-by,title,container-title,created,deposited"
+# A record whose whole title is "WITHDRAWN" is a pulled meeting abstract, which is routine. Never dated or counted.
+BARE = re.compile(r"^[\W_]*(withdrawn|retracted|removed)[\W_]*(abstract)?[\W_\d]*$", re.I)
+_known = None
+
+
+def known_marks():
+    """Papers already marked on their own record by the baseline day. Anything else marked later is new."""
+    global _known
+    if _known is None:
+        _known = set()
+        for f in glob.glob(os.path.join(HERE, "seed", "known_*.txt.gz")):
+            _known |= {l.split("|")[0] for l in gzip.open(f, "rt").read().split("\n") if l}
+    return _known
+
+
+def self_mark_date(c, it, doi):
+    """When was a paper marked on its own record? The mark itself carries the paper's publication date, which is
+    no use. Best evidence first: a linked notice (Elsevier files these as errata), then, for a mark never seen
+    before, the day the publisher re-filed the record. Otherwise unknown, and left undated."""
+    if BARE.match(" ".join(it.get("title") or [])):
+        return None
+    dep = ((it.get("deposited") or {}).get("date-time") or "")[:10]
+    linked = [((u.get("updated") or {}).get("date-time") or "")[:10] for u in it.get("updated-by") or []
+              if norm_doi(u.get("DOI")) != doi and u.get("type") in KIND and KIND[u["type"]] != "Concern"]
+    linked = [d for d in linked if d]
+    if linked:
+        return min(max(linked), dep) if dep else max(linked)
+    # The seed list holds every mark that existed on 2026-12-20. Anything not on it is newer, even when an earlier
+    # version of this tracker already stored it without a date. A date once set is never overwritten.
+    known = known_marks()
+    if known and doi not in known and kv_get(c, "notices_since"):
+        return dep or None
+    return None
+
+
+def _store(c, items):
+    n = 0
+    for it in items:
+        for u in it.get("update-to") or []:
+            tgt = norm_doi(u.get("DOI"))
+            kind = KIND.get(u.get("type") or "")
+            if not (tgt and kind):
+                continue
+            nd = norm_doi(it["DOI"])
+            own = nd == tgt
+            date = self_mark_date(c, it, nd) if own else notice_date(it, u)
+            c.execute("INSERT OR IGNORE INTO notices VALUES(?,?,?,?,?)",
+                      (nd, tgt, kind, date, (it.get("container-title") or [""])[0][:200]))
+            if own and date:
+                c.execute("UPDATE notices SET date=? WHERE notice_doi=? AND target_doi=? AND date IS NULL", (date, nd, tgt))
+            n += 1
+        late_batch(c, it)
+    return n
+
+
+def late_batch(c, it, size=20):
+    """Remember any single notice that covers many papers, by the day it was REGISTERED. A journal can announce a
+    batch weeks before filing it, and a count by announcement date would never show it as new."""
+    n = len({norm_doi(u.get("DOI")) for u in it.get("update-to") or [] if KIND.get(u.get("type") or "") in
+             ("Retraction", "Withdrawal", "Removal")})
+    if n < size:
+        return
+    b = kv_get(c, "batches") or {}
+    b[norm_doi(it["DOI"])] = {"registered": _created(it), "papers": n, "title": " ".join(it.get("title") or [])[:200],
+                              "journal": (it.get("container-title") or [""])[0][:200],
+                              "announced": min((d for d in (_notice_date(it, u) for u in it["update-to"]) if d), default=None)}
+    kv_set(c, "batches", b)
+
+
+def load_seed(c):
+    """One-off: dates for papers marked on their own record since June 2026, worked out from linked notices."""
+    f = os.path.join(HERE, "seed", "marks.csv.gz")
+    if kv_get(c, "marks_seed") == 1 or not os.path.exists(f):
+        return
+    n = 0
+    with gzip.open(f, "rt", newline="") as fh:
+        for doi, kind, date, journal in csv.reader(fh):
+            c.execute("INSERT OR IGNORE INTO notices VALUES(?,?,?,?,?)", (doi, doi, kind, date, journal))
+            n += c.execute("UPDATE notices SET date=? WHERE notice_doi=? AND target_doi=? AND (date IS NULL OR date=?)",
+                           (date, doi, doi, date)).rowcount
+    kv_set(c, "marks_seed", 1)
+    log(f"notices: dated {n} papers marked only on their own record")
+
+
+def _pull_day(c, b, t, day):
+    """Every notice of one type indexed on one day, checked against Crossref's own total. Crossref's long
+    result lists sometimes drop records without an error, so a short count is asked for again."""
+    flt = f"update-type:{t},from-index-date:{day},until-index-date:{day}"
+    for attempt in range(4):
+        got, off, total = {}, 0, None
+        while b.left():
+            d = crossref("works", filter=flt, rows="1000", offset=str(off), select=SELECT)
+            if not d:
+                return False, 0
+            total = d["message"].get("total-results", 0)
+            if total > 10000:  # a publisher re-filing in bulk: too many for this kind of paging
+                return _pull_window(c, b, flt, f"nd_{t}_{day}")
+            for it in d["message"].get("items", []):
+                got[it["DOI"].lower()] = it
+            off += 1000
+            if off >= total:
+                break
+        else:
+            return False, 0
+        if len(got) >= total:
+            n = _store(c, got.values())
+            c.commit()
+            return True, n
+        log(f"notices: {t} {day}: Crossref returned {len(got)} of {total}; asking again")
+    n = _store(c, got.values())
+    c.commit()
+    return True, n
+
+
 def _pull_window(c, b, flt, key):
     """Page through one filtered window with a cursor; resumable via key."""
     cur = kv_get(c, key, "*")
     got = 0
     while b.left() and cur:
-        d = crossref("works", filter=flt, rows="1000", cursor=cur,
-                     select="DOI,update-to,container-title,created")
+        d = crossref("works", filter=flt, rows="1000", cursor=cur, select=SELECT)
         if not d:
             return False, got
         items = d["message"].get("items", [])
-        rows = []
-        for it in items:
-            for u in it.get("update-to") or []:
-                tgt = norm_doi(u.get("DOI"))
-                kind = KIND.get(u.get("type") or "")
-                if tgt and kind:
-                    nd = norm_doi(it["DOI"])
-                    # A paper marked as its own notice (common for Elsevier "RETRACTED"/"WITHDRAWN"
-                    # flags) carries the paper's publication date, not the notice's: leave it undated.
-                    rows.append((nd, tgt, kind, None if nd == tgt else notice_date(it, u),
-                                 (it.get("container-title") or [""])[0][:200]))
-        c.executemany("INSERT OR IGNORE INTO notices VALUES(?,?,?,?,?)", rows)
-        got += len(rows)
+        got += _store(c, items)
         cur = d["message"].get("next-cursor") if items else None
         kv_set(c, key, cur)
     return cur is None, got
@@ -101,6 +209,29 @@ def pull_crossref(c, b):
     indexed since the previous run."""
     since = kv_get(c, "notices_since")
     this_year = int(today()[:4])
+    if since and all(kv_get(c, f"nc_{t}_full") for t in EXTRA_TYPES):
+        # Corrections are the bulk of the records, so retractions, withdrawals and removals go first.
+        done = kv_get(c, "nd_done") or {}
+        finished = True
+        order = ["retraction", "withdrawal", "removal", "expression_of_concern"] + [x for x in TYPES if x != "retraction"]
+        for t in order + [x for x in EXTRA_TYPES if x not in order]:
+            day = datetime.date.fromisoformat(done.get(t) or since)
+            tot = 0
+            while day <= datetime.date.today():
+                ok, got = _pull_day(c, b, t, day.isoformat())
+                if not ok:
+                    log(f"notices: {t}: +{tot}, stopped at {day}; resuming next run")
+                    finished = False  # one type that won't answer must not hold up the others
+                    break
+                tot += got
+                done[t] = day.isoformat()  # today is asked for again tomorrow, since it isn't over yet
+                kv_set(c, "nd_done", done)
+                day += datetime.timedelta(days=1)
+            else:
+                log(f"notices: {t}: +{tot}, up to date")
+        if finished:
+            kv_set(c, "notices_since", today())
+        return finished
     for t in TYPES:
         if since:
             windows = [(f"update-type:{t},from-index-date:{since}", f"nc_{t}_inc")]
@@ -279,6 +410,7 @@ def run(minutes):
     # all-fields board is never starved by it.
     tag = min(7, minutes * 0.35)
     b = Budget(minutes - tag)
+    load_seed(c)
     pull_retraction_watch(c)
     pull_crossref(c, b)
     fill_recent_fields(c, Budget(tag))
