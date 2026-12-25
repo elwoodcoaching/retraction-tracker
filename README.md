@@ -35,7 +35,7 @@ write. Copy the token into the `REVIEW_TOKEN` secret here.
 | Announced notices from Crossref and Retraction Watch (corrections, retractions, withdrawals, removals, concerns) | `notices.py` | 30 min |
 | List of papers in scope from OpenAlex (about 10.8 million) | `scope.py` | 50 min |
 | Publisher metadata re-filed with Crossref, compared with the last copy | `metawatch.py` | 35 + 35 min |
-| Full text of widely cited open-access papers, in rotation; prominent papers and repeat-retraction authors' papers weekly | `textwatch.py` | 60 min |
+| Full text of widely cited open-access papers, two rereads for every new paper; prominent papers and repeat-retraction authors' papers first | `textwatch.py` | 60 min |
 | Archived versions in the Wayback Machine, screened by fingerprint, then compared (finds changes already made) | `history.py` | 60 min |
 | Who funded corrected and retracted papers (Crossref funder records plus OpenAlex) | `funding.py` | 10 min |
 | Prominent papers and authors (citations, author h-index) | `prominence.py` | 15 min |
@@ -62,6 +62,8 @@ starts over.
 | Integrity tracker | Notices in every field; text and page checks in social science and psychology | Announced retractions and corrections, quiet text edits |
 | Shadow watch (`globalwatch.py`) | Every journal article and conference paper in Crossref | Records quietly changed; papers marked retracted with no separate notice after 60 days |
 | Wide watch (`widewatch.py`) | Papers in the 200 journals with the most retractions, and the most-cited papers in every field | Pages, PDFs and DOI records that vanish or gain a label; pages already gone when first checked |
+| Vanished papers (`ghosts.py`, runs inside the wide watch) | A daily count of papers in every journal Crossref lists; weekly full lists for the 150 journals with the highest retraction rates | Papers dropped from an index, papers missing from a journal's page and DOI numbering, including in old issues |
+| Quiet edits (`deepread.py`, runs beside the wide watch) | PubMed Central's daily list of about 9 million papers; sentence-level fingerprints of up to 200,000 most-cited archive papers, 100,000 most-cited web PDFs and 2,000 new papers a day | Changed numbers, reversed findings, author and disclosure changes, papers removed from the archive |
 
 **Papers marked on their own record.** Elsevier often labels a paper RETRACTED or WITHDRAWN on its own Crossref
 record, dated with the paper's publication date. These are dated by the linked notice if there is one, otherwise by
@@ -74,13 +76,13 @@ one weeks earlier.
 
 ## Reviewing flags
 
-Each new candidate of severity 2 or 3 opens an issue in the private site repo, labelled
-`integrity-candidate`, with what changed and links to the archived copies.
+`autoreview.py` runs at the end of each job and decides what happens to every flag:
 
-- Add the label **`approved`** to publish it on the site.
-- Add **`rejected`** to drop it.
-
-Nothing appears on the site without `approved`.
+- **Routine or settled** (a typo, a batch refiling, a notice that has since appeared): set aside, with the reason kept.
+- **Published automatically**, in one case only: the publisher's own record says the paper is retracted, and after 60
+  days there is still no separate notice. Set `AUTO_PUBLISH=0` in the shadow watch to turn this off.
+- **Needs a person:** the strongest few go on one standing issue in the private site repo, "Tracker: papers that need
+  your decision". Tick **Publish** or **Drop** under each. Publishers get 14 days to post a notice before a paper is listed.
 
 ## Costs and limits
 

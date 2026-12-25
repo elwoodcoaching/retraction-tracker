@@ -1,11 +1,9 @@
 """Turn the tracker's database into the small JSON files the site reads,
 and run the review queue through GitHub Issues.
 
-Review flow:
-  * Each new candidate of severity 2 or 3 becomes an issue labelled
-    "integrity-candidate", with the before-and-after evidence.
-  * Add the label "approved" to publish it on the site, or "rejected" to
-    drop it. Nothing reaches the site without the "approved" label.
+Review: autoreview.py decides what is routine, what is already settled and what needs
+a person. Anything that needs judgment waits on one standing list in the private repo and
+never reaches the site without a tick there.
 """
 import datetime
 import json
@@ -28,9 +26,8 @@ if os.environ.get("TRACKER_REVIEW_REPO"):
 else:
     REPO = os.environ.get("GITHUB_REPOSITORY")
     TOKEN = os.environ.get("GITHUB_TOKEN")
-MAX_NEW_ISSUES = int(os.environ.get("TRACKER_MAX_ISSUES", "25"))
 KIND_LABEL = {"metadata": "Publisher metadata", "fulltext": "Full text", "history": "Full text, against an archived copy",
-              "doi": "DOI record", "page": "Paper's web page", "data": "Linked data and supplements", "vanished": "Paper's web page"}
+              "doi": "DOI record", "ghost": "Missing from the record", "deep": "Full text", "page": "Paper's web page", "data": "Linked data and supplements", "vanished": "Paper's web page"}
 
 
 def gh(method, path, body=None):
@@ -44,63 +41,6 @@ def gh(method, path, body=None):
     except Exception as e:
         log("github:", method, path, e)
         return None
-
-
-def ensure_labels():
-    for name, color in (("integrity-candidate", "7A3B32"), ("approved", "2E7D4F"), ("rejected", "8C8C8C")):
-        gh("POST", "/labels", {"name": name, "color": color})  # fails harmlessly if it exists
-
-
-def issue_body(row, title, journal):
-    _id, doi, kind, detected, sev, summary, detail, evidence = row
-    d, ev = json.loads(detail or "{}"), json.loads(evidence or "{}")
-    lines = [f"**{summary}**", "", f"- Paper: [{title or doi}](https://doi.org/{doi})",
-             f"- Journal: {journal or 'unknown'}", f"- Where: {KIND_LABEL.get(kind, kind)}",
-             f"- Detected: {detected[:10]}", f"- Severity: {sev} of 3", "", "**What changed**"]
-    for k, v in d.items():
-        lines.append(f"- {k.replace('_', ' ')}: {v if not isinstance(v, list) else ', '.join(map(str, v)) or 'none'}")
-    lines += ["", "**Evidence**"] + [f"- {k.replace('_', ' ')}: {v}" for k, v in ev.items() if v]
-    lines += ["", "No correction, erratum or retraction notice for this paper was found when this was logged.",
-              "Check the evidence, then add the label `approved` to publish it on the site or `rejected` to drop it.",
-              f"<!-- change:{_id} -->"]
-    return "\n".join(lines)
-
-
-def sync_issues(c):
-    if not (REPO and TOKEN) or os.environ.get("TRACKER_REVIEW", "issues") != "issues":
-        log("publish: review issues off (no GitHub token or TRACKER_REVIEW != issues)")
-        return
-    ensure_labels()
-    # Read decisions on existing issues.
-    page = 1
-    while True:
-        lst = gh("GET", f"/issues?labels=integrity-candidate&state=all&per_page=100&page={page}")
-        if not lst:
-            break
-        for iss in lst:
-            labels = {l["name"] for l in iss.get("labels", [])}
-            st = "approved" if "approved" in labels else "rejected" if "rejected" in labels else None
-            if st:
-                c.execute("UPDATE changes SET status=? WHERE issue=?", (st, iss["number"]))
-        page += 1
-    # Open issues for new candidates, most serious first.
-    pend = [r[0] for r in c.execute("SELECT doi FROM changes WHERE status='new' AND severity>=2 AND issue IS NULL")]
-    ensure_titles(c, pend[:MAX_NEW_ISSUES * 4])
-    rows = c.execute("""SELECT ch.id, ch.doi, ch.kind, ch.detected, ch.severity, ch.summary, ch.detail, ch.evidence,
-                               t.title, j.name
-                        FROM changes ch LEFT JOIN scope s ON s.doi = ch.doi LEFT JOIN src j ON j.src = s.src
-                        LEFT JOIN titles t ON t.doi = ch.doi
-                        WHERE ch.status='new' AND ch.severity>=2 AND ch.issue IS NULL
-                        ORDER BY COALESCE((SELECT prominent FROM prominence p WHERE p.doi=ch.doi),0) DESC, ch.severity DESC, ch.detected LIMIT ?""", (MAX_NEW_ISSUES,)).fetchall()
-    for r in rows:
-        prom = c.execute("SELECT prominent, top_author, top_h FROM prominence WHERE doi=?", (r[1],)).fetchone()
-        tag = "[PROMINENT] " if prom and prom[0] else ""
-        iss = gh("POST", "/issues", {"title": f"{tag}[{r[4]}/3] {r[5]}: {(r[8] or r[1])[:90]}",
-                                     "body": issue_body(r[:8], r[8], r[9]), "labels": ["integrity-candidate"]})
-        if iss and iss.get("number"):
-            c.execute("UPDATE changes SET issue=?, status='in review' WHERE id=?", (iss["number"], r[0]))
-    c.commit()
-    log(f"publish: opened {len(rows)} review issues")
 
 
 def series(c):
@@ -527,7 +467,8 @@ def run():
     if prev_papers and papers < 0.9 * prev_papers:
         log(f"publish: database still building ({papers} of about {prev_papers} papers in scope); keeping the published site data")
         return
-    sync_issues(c)
+    import autoreview
+    autoreview.run(c, "main")
     os.makedirs(SITE_DATA, exist_ok=True)
     monthly, yearly = series(c)
     since = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()

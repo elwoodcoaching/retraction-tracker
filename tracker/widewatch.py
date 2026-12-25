@@ -22,10 +22,13 @@ import gzip
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.parse
 
+import deepread
+import ghosts
 import pagewatch
 from common import Budget, crossref, db, kv_get, kv_set, log, norm_doi, now_iso, openalex, src_id, today
 
@@ -115,6 +118,7 @@ def build_list(c, b):
 # ---------------------------------------------------------------- the checks
 
 _live = {}
+DEEP = {"stats": None}
 
 
 def live_notice(c, doi, *_a, **_k):
@@ -155,15 +159,17 @@ def due(c, table, limit, extra_where=""):
 
 def write_site(c):
     q = lambda s, *a: c.execute(s, a).fetchone()[0]
+    import publish
     out = {"updated": now_iso(), "papers": q("SELECT COUNT(*) FROM scope"),
            "doi_records": q("SELECT COUNT(*) FROM pw_handle WHERE state='ok'"),
            "pages": dict(c.execute("SELECT state, COUNT(*) FROM pw_page GROUP BY state").fetchall()),
+           "vanished": ghosts.stats(c), "text": DEEP["stats"],
            "publishers_blocking": len(blocked_prefixes(c)),
            "review": {s: q("SELECT COUNT(*) FROM changes WHERE status=? AND severity>=2", s)
-                      for s in ("new", "in review", "approved", "rejected")},
-           "approved": [{"doi": d, "detected": t[:10], "summary": s, "detail": json.loads(x or "{}"), "evidence": json.loads(e or "{}")}
-                        for d, t, s, x, e in c.execute("""SELECT doi, detected, summary, detail, evidence FROM changes
-                                                          WHERE status='approved' ORDER BY detected DESC""")]}
+                      for s in ("new", "in review", "approved", "rejected", "routine")},
+           "approved": [{"doi": d, "title": ti, "detected": t[:10], "where": publish.KIND_LABEL.get(k, k), "summary": s, "detail": json.loads(x or "{}"), "evidence": json.loads(e or "{}")}
+                        for d, ti, t, k, s, x, e in c.execute("""SELECT ch.doi, ti.title, ch.detected, ch.kind, ch.summary, ch.detail, ch.evidence FROM changes ch
+                                                          LEFT JOIN titles ti ON ti.doi=ch.doi WHERE ch.status='approved' ORDER BY ch.detected DESC""")]}
     os.makedirs(SITE, exist_ok=True)
     with open(os.path.join(SITE, "wide.json"), "w") as f:
         json.dump(out, f, separators=(",", ":"))
@@ -175,19 +181,33 @@ def run(minutes):
     c.executescript(pagewatch.SCHEMA)
     c.execute("CREATE TABLE IF NOT EXISTS main.priority(doi TEXT PRIMARY KEY, score REAL, why TEXT) WITHOUT ROWID")
     pagewatch.has_notice, pagewatch.due = live_notice, due
-    for share, name, fn in ((0.2, "list", build_list),
-                            (0.25, "DOI records", lambda c, b: pagewatch.run_handles(c, b, workers=12)),
-                            (0.45, "pages", lambda c, b: pagewatch.run_pages(c, b, per_run=60000, workers=16)),
+    c.commit()
+    # The text reader runs alongside: it is mostly waiting on downloads, and writes only to text.sqlite.
+    deep = subprocess.Popen([sys.executable, "deepread.py", str(minutes * 0.95)], cwd=HERE)
+    for share, name, fn in ((0.25, "vanished papers", ghosts.run),
+                            (0.15, "list", build_list),
+                            (0.2, "DOI records", lambda c, b: pagewatch.run_handles(c, b, workers=12)),
+                            (0.3, "pages", lambda c, b: pagewatch.run_pages(c, b, per_run=60000, workers=16)),
                             (0.05, "archive", pagewatch.run_archive), (0.05, "data", pagewatch.run_data)):
         try:
             fn(c, Budget(minutes * share))
         except Exception as e:
             log(f"wide: {name} stopped: {type(e).__name__}: {e}")
         c.commit()
+    try:
+        deep.wait(timeout=600)
+    except subprocess.TimeoutExpired:
+        deep.kill()
+        deep.wait()
+    try:
+        n, DEEP["stats"] = deepread.hand_over(c, pagewatch.log_change)
+        log(f"wide: {n} text changes passed to review")
+    except Exception as e:
+        log(f"wide: text findings could not be collected: {type(e).__name__}: {e}")
     Budget(15)
     try:
-        import publish
-        publish.sync_issues(c)
+        import autoreview
+        autoreview.run(c, "wide")
     except Exception as e:
         log(f"wide: review step failed: {e}")
     write_site(c)

@@ -37,7 +37,6 @@ SITE = os.environ.get("TRACKER_SITE_DATA", "data/integrity")
 SHARDS = 8  # SQLite attaches at most 10 files
 BACKFILL_UNTIL = os.environ.get("SHADOW_BACKFILL_UNTIL", "2012-01-01")
 WINDOWS = (("00:00:00", "05:59:59"), ("06:00:00", "11:59:59"), ("12:00:00", "17:59:59"), ("18:00:00", "23:59:59"))
-MAX_NEW_ISSUES = int(os.environ.get("SHADOW_MAX_ISSUES", "15"))
 BULK = 40  # this many of one kind of change at one publisher in one day = a platform-wide re-filing, not a quiet edit
 SELECT = "DOI,title,abstract,author,references-count,updated-by,deposited,created,resource,license,publisher,container-title"
 GRACE = 60  # days to wait for a separate notice before a marked paper is sent for review
@@ -341,55 +340,79 @@ def enrich(c, rows):
     return out
 
 
-def review(c):
-    """Open review issues for the most serious new candidates and read back decisions."""
-    import publish  # reuses the main tracker's GitHub helpers and review repo settings
-    if not (publish.REPO and publish.TOKEN):
-        log("shadow: review issues off (no token)")
-        return
-    publish.gh("POST", "/labels", {"name": "shadow-candidate", "color": "5E4448"})
-    page = 1
-    while True:
-        lst = publish.gh("GET", f"/issues?labels=shadow-candidate&state=all&per_page=100&page={page}")
-        if not lst:
-            break
-        for iss in lst:
-            labels = {l["name"] for l in iss.get("labels", [])}
-            stt = "approved" if "approved" in labels else "rejected" if "rejected" in labels else None
-            if stt:
-                c.execute("UPDATE cand SET status=? WHERE issue=?", (stt, iss["number"]))
-        page += 1
-    rows = c.execute("""SELECT id, doi, day, sev, kinds, detail, publisher, journal FROM cand
-                        WHERE status='new' AND issue IS NULL ORDER BY sev DESC, day DESC LIMIT ?""",
-                     (MAX_NEW_ISSUES * 4,)).fetchall()
-    extra = enrich(c, [r[1] for r in rows])
-    # Highly cited papers first: those are the ones a quiet change matters most for.
-    rows.sort(key=lambda r: (r[3], (extra.get(r[1]) or {}).get("cites", 0)), reverse=True)
-    opened = 0
-    for _id, doi, day, sev, kinds, detail, pub, jr in rows[:MAX_NEW_ISSUES]:
-        d, x = json.loads(detail), extra.get(doi) or {}
-        d.update({k: v for k, v in x.items() if v})
-        c.execute("UPDATE cand SET detail=? WHERE id=?", (json.dumps(d), _id))
-        title = d.get("title_after") or x.get("openalex_title") or doi
-        lines = [f"**{', '.join(json.loads(kinds)).capitalize()} changed in the Crossref record, with no notice**", "",
-                 f"- Paper: [{title}](https://doi.org/{doi})", f"- Journal: {jr or 'unknown'} ({pub or 'unknown publisher'})",
-                 f"- Field: {x.get('field') or 'unknown'}; cited {x.get('cites', 0):,} times",
-                 f"- Re-filed with Crossref: {day}", f"- Severity: {sev} of 3", "", "**What changed**"]
-        for k, v in d.items():
-            if k in ("cites", "field", "domain"):
-                continue
-            lines.append(f"- {k.replace('_', ' ')}: {', '.join(map(str, v)) if isinstance(v, list) else v}")
-        lines += ["", "OpenAlex updates more slowly than Crossref, so its title and author list are often the "
-                      "version from before the change.",
-                  f"- Current Crossref record: https://api.crossref.org/works/{doi}",
-                  "", "Label `approved` to publish it on the site, or `rejected` to drop it.", f"<!-- shadow:{_id} -->"]
-        iss = publish.gh("POST", "/issues", {"title": f"[shadow {sev}/3] {', '.join(json.loads(kinds))}: {title[:80]}",
-                                             "body": "\n".join(lines), "labels": ["shadow-candidate"]})
-        if iss and iss.get("number"):
-            c.execute("UPDATE cand SET issue=?, status='in review' WHERE id=?", (iss["number"], _id))
-            opened += 1
+NEG = re.compile(r"\b(not|no|never|without|non|lack|fail\w*|un\w+|in(effective|significant)\w*)\b", re.I)
+
+
+def surnames(names):
+    """Last names only, without accents or initials, so 'J. P. M\u00fcller' and 'Jan Muller' match."""
+    import unicodedata
+    out = []
+    for n in names or []:
+        t = "".join(ch for ch in unicodedata.normalize("NFKD", str(n)) if not unicodedata.combining(ch)).lower()
+        w = [x for x in re.findall(r"[^\W\d_]+", t) if len(x) > 1 and x not in ("jr", "sr", "ii", "iii", "md", "phd")]
+        out.append(w[-1] if w else t.strip())
+    return out
+
+
+def routine(kinds, detail, x, crowd):
+    """Why a flag is ordinary housekeeping, or None if a person should see it. x is OpenAlex's older copy of the record."""
+    import difflib
+    if any("retracted or withdrawn" in k for k in kinds):
+        return None
+    if crowd >= 5:
+        return "same change to several papers in one journal"
+    why = []
+    for k in kinds:
+        if k == "title":
+            a, b = x.get("openalex_title") or "", detail.get("title_after") or ""
+            na, nb = (re.sub(r"\W+", " ", re.sub(r"<[^>]+>|&\w+;", " ", t)).lower().strip() for t in (a, b))
+            if not a:
+                return None
+            if na == nb:
+                continue                        # OpenAlex already shows the new title, so there is nothing to compare
+            same = difflib.SequenceMatcher(None, na, nb).ratio()
+            if same < 0.9 or re.findall(r"\d+", na) != re.findall(r"\d+", nb) or len(NEG.findall(na)) != len(NEG.findall(nb)):
+                return None
+            why.append("spelling or formatting of the title")
+        elif k in ("author names or order", "authors added or removed"):
+            old, new = surnames(x.get("openalex_authors")), surnames(detail.get("authors_after"))
+            if not old or len(x.get("openalex_authors") or []) >= 25:
+                return None
+            if old == new and k == "author names or order":
+                why.append("spelling of author names")
+            elif old != new:
+                return None
+        elif k in ("abstract", "abstract removed"):
+            if (x.get("cites") or 0) >= 20:
+                return None                     # can't see the old abstract, so only well-cited papers are worth a look
+            why.append("abstract refiled on a little-cited paper")
+    return "; ".join(why) or "the older version isn't available to compare"
+
+
+def triage(c, limit=1500):
+    """Set routine changes aside so the review list holds only what a person should judge. Nothing is deleted."""
+    rows = c.execute("SELECT id, doi, kinds, detail, journal FROM cand WHERE status='new' AND issue IS NULL ORDER BY day DESC LIMIT ?", (limit,)).fetchall()
+    crowd = {}
+    for _, _, k, _, j in rows:
+        crowd[(j, k)] = crowd.get((j, k), 0) + 1
+    extra, n = enrich(c, [r[1] for r in rows]), 0
+    for _id, doi, k, detail, j in rows:
+        x, d = extra.get(doi), json.loads(detail)
+        if x is None and crowd[(j, k)] < 5:
+            continue                            # OpenAlex didn't answer for this one: try again tomorrow
+        why = routine(json.loads(k), d, x or {}, crowd[(j, k)] if j else 0)
+        if why:
+            d["set_aside"] = why
+            c.execute("UPDATE cand SET status='routine', detail=? WHERE id=?", (json.dumps(d), _id))
+            n += 1
     c.commit()
-    log(f"shadow: opened {opened} review issues")
+    log(f"shadow: {n} of {len(rows)} waiting flags set aside as routine")
+
+
+def review(c):
+    """Everything that isn't routine: settled, published, waiting, or on the standing list. See autoreview.py."""
+    import autoreview
+    autoreview.run(c, "shadow")
 
 
 def publish_site(c):
@@ -413,7 +436,7 @@ def publish_site(c):
                      "announced": r[5], "bulk": r[6]} for r in days],
            "kinds_30d": kinds,
            "review": {s: c.execute("SELECT COUNT(*) FROM cand WHERE status=?", (s,)).fetchone()[0]
-                      for s in ("new", "in review", "approved", "rejected")},
+                      for s in ("new", "in review", "approved", "rejected", "routine")},
            "own_record_marks": {"since_start": c.execute("SELECT COUNT(*) FROM marks").fetchone()[0],
                                 "last_30d": c.execute("SELECT COUNT(*) FROM marks WHERE first_seen>=?", (since,)).fetchone()[0],
                                 "never_announced": c.execute("SELECT COUNT(*) FROM marks WHERE checked IS NOT NULL AND notice=0").fetchone()[0]},
@@ -430,7 +453,7 @@ def run(minutes):
     live(c, b)      # first, and usually minutes: the day's re-filings
     backfill(c, b)  # whatever time is left
     Budget(20)      # fresh allowance for the lookups and issues below
-    for step in (overdue, review, publish_site):
+    for step in (overdue, triage, review, publish_site):
         try:
             step(c)
         except Exception as e:

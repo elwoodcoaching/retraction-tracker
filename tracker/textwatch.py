@@ -171,20 +171,21 @@ def run(minutes, per_run=12000, workers=8, saves=250):
     c = db()
     c.execute("CREATE TABLE IF NOT EXISTS main.priority(doi TEXT PRIMARY KEY, score REAL, why TEXT) WITHOUT ROWID")
     b = Budget(minutes)
-    rows = c.execute("""
-        SELECT s.doi, s.oa_pdf, t.checked, t.n_pages, t.f_numbers, t.n_numbers, t.minhash
-        FROM scope s LEFT JOIN text_fp t ON t.doi = s.doi
-        LEFT JOIN prominence p ON p.doi = s.doi
-        LEFT JOIN priority q ON q.doi = s.doi
-        WHERE s.oa_pdf IS NOT NULL AND COALESCE(t.fails, 0) < 3
-        ORDER BY t.checked IS NOT NULL,
-                 -- Weekly rechecks: very highly cited papers, prominent papers, and the
-                 -- other work of authors with repeat retractions.
-                 CASE WHEN (s.cites >= 500 OR p.prominent = 1 OR q.doi IS NOT NULL)
-                       AND t.checked < date('now', '-7 days') THEN 0 ELSE 1 END,
-                 CASE WHEN t.checked IS NULL THEN -COALESCE(q.score, 0) ELSE 0 END,
-                 CASE WHEN t.checked IS NULL THEN -s.cites ELSE 0 END, t.checked
-        LIMIT ?""", (per_run,)).fetchall()
+    # A quiet edit shows only when a paper is read twice, so rereads get two turns for every new paper. Before
+    # 2026-12-24 new papers always came first, which meant nothing would have been reread until all had been read once.
+    base = """SELECT s.doi, s.oa_pdf, t.checked, t.n_pages, t.f_numbers, t.n_numbers, t.minhash
+              FROM scope s LEFT JOIN text_fp t ON t.doi = s.doi LEFT JOIN prominence p ON p.doi = s.doi
+              LEFT JOIN priority q ON q.doi = s.doi WHERE s.oa_pdf IS NOT NULL AND COALESCE(t.fails, 0) < 3 AND """
+    again = c.execute(base + """t.checked < date('now', '-7 days')
+        ORDER BY (s.cites >= 500 OR COALESCE(p.prominent, 0) = 1 OR q.doi IS NOT NULL) DESC, t.checked LIMIT ?""", (per_run,)).fetchall()
+    first = c.execute(base + "t.checked IS NULL ORDER BY COALESCE(q.score, 0) DESC, s.cites DESC LIMIT ?", (per_run,)).fetchall()
+    rows, a, f = [], iter(again), iter(first)
+    while len(rows) < per_run:
+        turn = [x for x in (next(a, None), next(a, None), next(f, None)) if x is not None]
+        if not turn:
+            break
+        rows += turn
+    log(f"textwatch: {len(again)} papers due to be reread, {len(first)} not read yet")
     log(f"textwatch: {len(rows)} papers queued")
     done = changes = 0
     with cf.ThreadPoolExecutor(workers) as ex:
