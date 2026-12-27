@@ -20,7 +20,7 @@ import json
 import re
 import sys
 
-from common import Budget, db, get, log, norm_doi, notice_since, now_iso, openalex, today
+from common import kv_get, kv_set, Budget, db, get, log, norm_doi, notice_since, now_iso, openalex, today
 
 WORD = re.compile(r"[a-z0-9]+")
 STOP = set("a an the of and or in on for to with by from at as is are was were be this that its their our "
@@ -182,6 +182,9 @@ def pages(c, b, per_run=4000, workers=6):
     c.execute("""CREATE TABLE IF NOT EXISTS main.landing(doi TEXT PRIMARY KEY, checked TEXT, state TEXT,
                  strikes INTEGER DEFAULT 0, first_strike TEXT, logged INTEGER DEFAULT 0) WITHOUT ROWID""")
     month_ago = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+    if not kv_get(c, "late_fixed_landing"):  # one-time: some "blocked" pages were only out of time, so look again
+        c.execute("UPDATE landing SET checked='2000-01-01' WHERE state='blocked'")
+        kv_set(c, "late_fixed_landing", 1)
     todo = [r[0] for r in c.execute("""SELECT s.doi FROM scope s
         LEFT JOIN landing l ON l.doi=s.doi
         LEFT JOIN prominence p ON p.doi=s.doi
@@ -192,11 +195,13 @@ def pages(c, b, per_run=4000, workers=6):
     log(f"vanish: {len(todo)} paper pages to check")
     with cf.ThreadPoolExecutor(workers) as ex:
         for i in range(0, len(todo), 60):
-            if not b.left():
+            if not b.left(60):  # leave the last batch time to finish, or its papers would be recorded as blocked
                 break
             batch = todo[i:i + 60]
             for doi, st in ex.map(_landing, batch):
                 if st == "missing-or-blocked":
+                    if not b.left(5):
+                        continue  # out of time, so nothing was learned about this paper
                     code = _status(doi)
                     st = "missing" if code in (404, 410) else "blocked"
                 row = c.execute("SELECT strikes, first_strike, checked FROM landing WHERE doi=?", (doi,)).fetchone()

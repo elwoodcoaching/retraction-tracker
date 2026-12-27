@@ -59,12 +59,13 @@ CREATE INDEX IF NOT EXISTS main.pw_data_doi ON pw_data(doi);
 # ---------------------------------------------------------------- HTTP
 
 def http(url, method="GET", accept="text/html,application/xhtml+xml,*/*;q=0.8", timeout=30, max_bytes=MAX_BYTES):
-    """Return (state, status, final_url, body). state is ok / missing / blocked / error.
+    """Return (state, status, final_url, body). state is ok / missing / blocked / error / late.
 
-    Never raises. Stops early when the step's time budget is nearly used up."""
+    Never raises. "late" means the step ran out of time before asking: nothing was learned, so callers must not
+    record it, or the paper would wait a month for its next check."""
     left = common._left()
     if left is not None and left < 8:
-        return "error", None, url, b""
+        return "late", None, url, b""
     if left is not None:
         timeout = max(5, min(timeout, left - 4))
     req = urllib.request.Request(url, method=method, headers={"User-Agent": BROWSER_UA, "Accept": accept,
@@ -86,7 +87,8 @@ def http(url, method="GET", accept="text/html,application/xhtml+xml,*/*;q=0.8", 
             return "blocked", e.code, url, body
         return "error", e.code, url, body
     except Exception:
-        return "error", None, url, b""
+        left = common._left()
+        return ("late" if left is not None and left < 8 else "error"), None, url, b""
 
 
 BLOCK_MARKS = (b"cf-chl", b"challenge-platform", b"just a moment", b"captcha", b"are you a robot",
@@ -364,7 +366,7 @@ def run_handles(c, b, workers=8, batch=400):
             for doi, (st, url, ts) in zip(todo[i:i + batch], ex.map(handle_record, todo[i:i + batch])):
                 row = c.execute("SELECT url, strikes, first_bad, checked FROM pw_handle WHERE doi=?", (doi,)).fetchone()
                 old_url, strikes, first_bad, last = row if row else (None, 0, None, None)
-                if st in ("blocked", "error"):
+                if st in ("blocked", "error", "late"):
                     continue  # say nothing about this record today
                 if st == "missing":
                     if strikes == 0 or days_since(last or now_iso()) >= CONFIRM_GAP_DAYS:
@@ -430,6 +432,8 @@ def fetch_page(doi):
         ps, pc, _, pb = http(p["pdf_url"], method="GET", accept="application/pdf,*/*;q=0.5", timeout=30, max_bytes=2048)
         if ps == "ok":
             pdf_state = "ok" if pb[:5] == b"%PDF-" or b"pdf" in pb[:200].lower() else "html"
+        elif ps == "late":
+            st = "late"  # ran out of time halfway through: check the whole paper again next run
         else:
             pdf_state = ps
     return doi, st, code, final, p, pdf_state
@@ -455,14 +459,23 @@ def already_gone(c, doi, code, now):
                {"doi_link": f"https://doi.org/{doi}", "archived_copy": copy}, "gone-before")
 
 
-def run_pages(c, b, per_run=6000, workers=6):
+def run_pages(c, b, per_run=6000, workers=6, margin=45):
+    # One-time clean-up: until Dec. 24, 2026, papers the run had no time for were recorded as errors and set
+    # aside for 30 days. They have no page status and were never read, so put them back in the queue.
+    if not common.kv_get(c, "pw_late_fixed"):
+        n = c.execute("DELETE FROM pw_page WHERE state='error' AND status IS NULL AND title_h IS NULL").rowcount
+        common.kv_set(c, "pw_late_fixed", 1)
+        c.commit()
+        log(f"pagewatch: {n} papers that were never really checked put back in the queue")
     todo = due(c, "pw_page", per_run)
     log(f"pagewatch: {len(todo)} paper pages due")
     with cf.ThreadPoolExecutor(workers) as ex:
         for i in range(0, len(todo), 48):
-            if not b.left():
+            if not b.left(margin):
                 break
             for doi, st, code, final, p, pdf_state in ex.map(fetch_page, todo[i:i + 48]):
+                if st == "late":
+                    continue
                 if st in ("blocked", "error"):
                     c.execute("""INSERT INTO pw_page(doi,checked,first_seen,status,state) VALUES(?,?,?,?,?)
                                  ON CONFLICT(doi) DO UPDATE SET checked=excluded.checked, status=excluded.status""",
@@ -589,7 +602,7 @@ def run_data(c, b, workers=4):
                 doi, pst, pfp, pver, strikes, first_bad, last = c.execute(
                     "SELECT doi, state, fp, version, strikes, first_bad, checked FROM pw_data WHERE link=?", (link,)).fetchone()
                 now = now_iso()
-                if st in ("blocked", "error"):
+                if st in ("blocked", "error", "late"):
                     continue
                 kind, ident = link.split(":", 1)
                 url = {"osf": f"https://osf.io/{ident}", "zenodo": f"https://zenodo.org/records/{ident}",
@@ -630,6 +643,12 @@ def run(minutes):
     c.execute("""CREATE TABLE IF NOT EXISTS main.prominence(doi TEXT PRIMARY KEY, checked TEXT, cites INTEGER,
                  authors TEXT, top_author TEXT, top_h INTEGER, prominent INTEGER) WITHOUT ROWID""")
     end = time.time() + 60 * minutes
+    try:  # research data: Harvard Dataverse and the dataset register
+        import datawatch
+        datawatch.run(c, minutes * 0.4)
+        minutes = max(2, (end - time.time()) / 60)
+    except Exception as e:
+        log(f"datawatch: {type(e).__name__}: {e}")
     run_handles(c, Budget(minutes * 0.2))
     run_pages(c, Budget(max(0.5, min(minutes * 0.5, (end - time.time()) / 60 - 1))))
     run_archive(c, Budget(max(0.5, min(minutes * 0.15, (end - time.time()) / 60 - 1))))

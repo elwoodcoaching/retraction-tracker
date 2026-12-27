@@ -35,13 +35,17 @@ def screen(c, b, per_run):
         LEFT JOIN prominence p ON p.doi=s.doi LEFT JOIN priority q ON q.doi=s.doi
         WHERE s.oa_pdf IS NOT NULL AND s.doi NOT IN (SELECT doi FROM cdx)
         ORDER BY COALESCE(p.prominent,0) DESC, COALESCE(q.score,0) DESC, s.cites DESC LIMIT ?""", (per_run,)).fetchall()
-    n = multi = 0
+    n = multi = misses = 0
     for doi, url in rows:
         if not b.left():
             break
         d = get(CDX, {"url": url, "output": "json", "fl": "timestamp,digest,length",
-                      "filter": "statuscode:200", "collapse": "digest", "limit": "200"}, timeout=90, tries=3)
+                      "filter": "statuscode:200", "collapse": "digest", "limit": "200"}, timeout=45, tries=1)
         if d is None:
+            misses += 1
+            if misses >= 8 and not n:
+                log("history: the archive's index is not answering from here today; stopping early")
+                break
             continue  # unreachable today: try again tomorrow
         caps = d[1:] if d else []
         c.execute("INSERT OR REPLACE INTO cdx(doi,url,checked,n_digests,first_ts,last_ts,versions) VALUES(?,?,?,?,?,?,?)",
@@ -66,10 +70,10 @@ def pick(versions):
 def compare(c, b, per_run):
     rows = c.execute("""SELECT x.doi, x.url, x.versions FROM cdx x JOIN scope s ON s.doi=x.doi
         LEFT JOIN priority q ON q.doi=x.doi
-        WHERE x.n_digests > 1 AND x.compared IS NULL ORDER BY COALESCE(q.score,0) DESC, s.cites DESC LIMIT ?""", (per_run,)).fetchall()
-    n = found = 0
+        WHERE x.n_digests > 1 AND x.compared IS NULL AND COALESCE(x.fails,0) < 3 ORDER BY COALESCE(q.score,0) DESC, s.cites DESC LIMIT ?""", (per_run,)).fetchall()
+    n = found = done = 0
     for doi, url, versions in rows:
-        if not b.left():
+        if not b.left(90):  # a paper cut off halfway would be marked as compared
             break
         n += 1
         vs = pick(json.loads(versions))
@@ -79,7 +83,11 @@ def compare(c, b, per_run):
             fp = fingerprint_bytes(raw)
             if fp:
                 fps.append((ts, fp))
+        if len(fps) < 2:
+            c.execute("UPDATE cdx SET fails=COALESCE(fails,0)+1 WHERE doi=?", (doi,))
+            continue  # fewer than two copies could be read, so nothing was compared
         c.execute("UPDATE cdx SET compared=? WHERE doi=?", (now_iso(), doi))
+        done += 1
         for (t0, a), (t1, z) in zip(fps, fps[1:]):
             sim = similarity(a["minhash"], z["minhash"])
             nums = a["f_numbers"] != z["f_numbers"]
@@ -107,13 +115,17 @@ def compare(c, b, per_run):
         if n % 50 == 0:
             c.commit()
     c.commit()
-    log(f"history: compared {n} papers with several archived versions; {found} changes logged")
+    log(f"history: compared {done} of {n} papers with several archived versions; {found} changes logged")
 
 
 def run(minutes, per_run=15000):
     c = db()
     c.execute("""CREATE TABLE IF NOT EXISTS tx.cdx(doi TEXT PRIMARY KEY, url TEXT, checked TEXT, n_digests INTEGER,
                  first_ts TEXT, last_ts TEXT, versions TEXT, compared TEXT) WITHOUT ROWID""")
+    try:
+        c.execute("ALTER TABLE tx.cdx ADD COLUMN fails INTEGER")
+    except Exception:
+        pass  # already there
     screen(c, Budget(minutes * 0.4), per_run)
     compare(c, Budget(minutes * 0.6), per_run)
 

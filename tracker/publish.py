@@ -181,7 +181,7 @@ def retraction_detail(c):
         w = cby.get(doi, {})
         after = sum(x["cited_by_count"] for x in w.get("counts_by_year") or [] if x["year"] > int(d[:4]))
         toplist.append({"doi": doi, "title": w.get("title"), "journal": (((w.get("primary_location") or {}).get("source") or {}).get("display_name")),
-                        "published": py, "retracted": d[:4], "cites": cites, "cites_after": after,
+                        "published": py, "retracted": d[:4], "cites": max(cites or 0, after), "cites_after": after,
                         "reason": reason_group(reasons) or "other or not stated"})
     # Citations after retraction, across all retracted papers in scope (refreshed weekly).
     z = kv_get(c, "zombie")
@@ -418,6 +418,16 @@ def all_fields(c):
         log(f"publish: all-fields board waiting ({tagged or 0} of {named} recent papers have a field)")
         return None
     windows = {"day": 1, "week": 7, "month": 30, "year": 365}
+    end = today_.isoformat()
+    dom_of = dict(c.execute("SELECT doi, domain FROM nfield WHERE domain IS NOT NULL").fetchall())
+    dom_of.update((d, "Social Sciences") for (d,) in c.execute(
+        "SELECT target_doi FROM notices WHERE target_doi IN (SELECT doi FROM scope) UNION "
+        "SELECT target_doi FROM rw WHERE target_doi IN (SELECT doi FROM scope)"))
+    first = {g: dict(c.execute("""SELECT target_doi, MIN(date) FROM (
+              SELECT target_doi, date FROM notices WHERE kind=? AND date IS NOT NULL
+              UNION ALL SELECT target_doi, date FROM rw WHERE nature=? AND date IS NOT NULL) GROUP BY target_doi""", kn).fetchall())
+             for g, kn in (("retractions", ("Retraction", "Retraction")), ("concerns", ("Concern", "Expression of concern")))}
+    every = c.execute("SELECT kind, target_doi, date FROM notices WHERE date >= ? AND date <= date('now')", (since,)).fetchall()
     counts, recent = {}, {}
     for dom in ["All"] + DOMAIN_ORDER:
         sel = [r for r in rows if dom == "All" or r[3] == dom]
@@ -426,7 +436,12 @@ def all_fields(c):
             cnt[g] = {}
             for w, days in windows.items():
                 cut = (today_ - datetime.timedelta(days=days)).isoformat()
-                cnt[g][w] = len({r[2] for r in sel if KGROUP.get(r[1]) == g and r[0] > cut})
+                if g in first:  # same count as the monthly chart: each paper once, at its first date, from both sources
+                    cnt[g][w] = sum(1 for doi, d in first[g].items() if cut < d <= end and (dom == "All" or dom_of.get(doi) == dom))
+                elif dom == "All":
+                    cnt[g][w] = len({doi for k, doi, d in every if KGROUP.get(k) == g and d > cut})
+                else:
+                    cnt[g][w] = len({r[2] for r in sel if KGROUP.get(r[1]) == g and r[0] > cut})
         counts[dom] = cnt
         sel.sort(key=lambda r: (r[0], r[1] != "Correction", r[6] or 0), reverse=True)
         keep = [r for r in sel if r[1] != "Correction"][:30] + [r for r in sel if r[1] == "Correction"][:15]

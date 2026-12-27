@@ -25,7 +25,7 @@ import html
 import re
 import sys
 
-from common import Budget, db, get, log, norm_doi, now_iso, openalex
+from common import kv_get, kv_set, Budget, db, get, log, norm_doi, now_iso, openalex
 
 RESULTS = re.compile(
     r"\b(table|tables)\s*\d|\bfig(ure)?s?\.?\s*\d+[a-z]?\b.{0,80}\b(data|values?|incorrect|wrong|erroneous|replaced)\b|"
@@ -143,13 +143,17 @@ def run(minutes, workers=4, pages=True, page_cap=3000):
                     c.execute("INSERT OR REPLACE INTO notice_text VALUES(?,?,?,?,?,?)",
                               (doi, now_iso(), "openalex" if t else None, (t or "")[:4000], cls, down))
             c.commit()
+    # One-time clean-up: until Dec. 24, 2026, notices the run had no time for were marked unreadable for good.
+    if not kv_get(c, "late_fixed_notices"):
+        c.execute("UPDATE notice_text SET src=NULL WHERE src='page-failed'")
+        kv_set(c, "late_fixed_notices", 1)
     # Notices OpenAlex has no text for: read the notice's own page (daily job only).
     if pages:
         rows = [r[0] for r in c.execute("SELECT notice_doi FROM notice_text WHERE cls='unread' AND src IS NULL "
                                         "ORDER BY checked LIMIT ?", (page_cap,))]
         with cf.ThreadPoolExecutor(workers) as ex:
             for i in range(0, len(rows), 40):
-                if not b.left():
+                if not b.left(60):  # a notice that isn't read here is marked as unreadable for good
                     break
                 for doi, t in zip(rows[i:i + 40], ex.map(page_text, rows[i:i + 40])):
                     cls, down = classify(t)

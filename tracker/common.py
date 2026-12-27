@@ -288,7 +288,9 @@ class Budget:
         self.end = time.time() + 60 * float(minutes)
         DEADLINE = self.end  # the budget in use sets how long any one request may wait
 
-    def left(self):
+    def left(self, margin=0):
+        """Is there time left? Loops that start slow requests pass a margin in seconds, so the last batch can finish
+        properly. Without it, every request made in the final seconds gives up at once and looks like a failure."""
         global DEADLINE
         DEADLINE = self.end  # a step that switches between budgets keeps the right one active
-        return time.time() < self.end
+        return time.time() < self.end - margin
