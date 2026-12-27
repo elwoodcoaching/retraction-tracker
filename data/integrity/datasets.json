@@ -1,0 +1,19 @@
+{
+ "updated": "2026-12-27T21:15:32Z",
+ "harvard": {
+  "listed": 9930,
+  "list_complete": false,
+  "read_since_outage": 0,
+  "missing_once": 0,
+  "gone": 0,
+  "held": null,
+  "list_sha256": "3ec05e743727ebe88b72ecac68149c63c73de72e79d73bfc75057fd59954d992"
+ },
+ "register": {
+  "Harvard Dataverse": null,
+  "ICPSR": null,
+  "Dryad": null,
+  "Mendeley Data": null,
+  "OSF": null
+ }
+}
