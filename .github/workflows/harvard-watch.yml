@@ -1,0 +1,119 @@
+# Harvard Dataverse watch: saves independent "before" copies while the site is down, then compares once it is back.
+# Its own job and database, so it never slows the other trackers.
+name: Harvard watch
+
+on:
+  schedule:
+    - cron: "11 0,6,12,18 * * *"   # every six hours, so the first look comes soon after the site returns
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: harvard-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+      STATE_KEY: ${{ secrets.STATE_KEY }}
+      DATAVERSE_TOKEN: ${{ secrets.DATAVERSE_TOKEN }}   # optional
+      TRACKER_REVIEW_REPO: elwoodcoaching/AsturiasProject
+      TRACKER_REVIEW_TOKEN: ${{ secrets.REVIEW_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd sqlite3
+
+      - name: Check the state key
+        run: |
+          if [ -z "$STATE_KEY" ]; then
+            echo "::error::Add a STATE_KEY secret (any long password). This repo is public, so the database is stored encrypted."
+            exit 1
+          fi
+
+      # The database is one file, so a save is never half there. If it exists but can't be restored, stop:
+      # carrying on would replace the "before" copies with an empty database.
+      - name: Restore the database
+        run: |
+          set -eo pipefail
+          mkdir -p harvard
+          # Only a clear "not found" means a first run. Any other error stops here.
+          for i in 1 2 3 4; do
+            if gh release view harvard-state >/dev/null 2>err.txt; then have=yes; break; fi
+            if grep -qi "not found" err.txt; then have=no; break; fi
+            have=unknown; sleep 20
+          done
+          if [ "$have" = unknown ]; then cat err.txt; echo "::error::Couldn't tell whether a saved database exists, so stopping."; exit 1; fi
+          if [ "$have" = yes ]; then
+            n=$(gh release view harvard-state --json assets --jq '[.assets[] | select(.name | startswith("state"))] | length')
+            if [ "$n" -gt 0 ]; then
+              # the newest complete copy; the one before it is kept as a spare
+              name=$(gh release view harvard-state --json assets --jq '[.assets[] | select(.name | startswith("state"))] | sort_by(.name) | last | .name')
+              gh release download harvard-state --pattern "$name" --output state.enc --clobber
+              openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:STATE_KEY -in state.enc | zstd -d -q | tar -x -C harvard
+              rm state.enc
+            fi
+          else
+            echo "First run: starting with an empty database."
+          fi
+          ls -la harvard
+        timeout-minutes: 30
+
+      - name: Collect and compare
+        working-directory: tracker
+        env:
+          TRACKER_STATE: ../harvard
+          TRACKER_SITE_DATA: ../data/integrity
+        run: python harvardwatch.py 300
+        continue-on-error: true
+        timeout-minutes: 315
+
+      - name: Save the database (encrypted)
+        run: |
+          set -eo pipefail
+          cd harvard
+          ls *.sqlite >/dev/null 2>&1 || { echo "No database yet, nothing to save."; exit 0; }
+          for f in *.sqlite; do sqlite3 "$f" "PRAGMA wal_checkpoint; SELECT COUNT(*) FROM sqlite_master;" >/dev/null; done
+          name="state-$(date -u +%Y%m%d-%H%M%S).tar.zst.enc"
+          tar -c *.sqlite | zstd -q -T0 -3 | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_KEY -out "../$name"
+          cd ..
+          gh release view harvard-state >/dev/null 2>&1 || \
+            gh release create harvard-state --title "Harvard watch state" \
+              --notes "Encrypted working database for the Harvard Dataverse watch. Updated by the workflow." --latest=false
+          for i in 1 2 3; do
+            gh release upload harvard-state "$name" --clobber && break
+            [ "$i" = 3 ] && exit 1
+            sleep 30
+          done
+          # Once the "before" copies are complete, keep one permanent copy that is never replaced.
+          if [ -f harvard/FROZEN ] && [ "$(gh release view harvard-state --json assets --jq '[.assets[] | select(.name | startswith("before"))] | length')" = 0 ]; then
+            cp "$name" "before-outage-${name#state-}" && gh release upload harvard-state "before-outage-${name#state-}"
+          fi
+          # keep the newest two
+          gh release view harvard-state --json assets --jq '[.assets[].name | select(startswith("state"))] | sort | .[:-2][]' | \
+            while read -r old; do gh release delete-asset harvard-state "$old" --yes; done
+        timeout-minutes: 30
+
+      - name: Commit site data
+        timeout-minutes: 5
+        run: |
+          [ -f data/integrity/harvard.json ] || { echo "Nothing to commit."; exit 0; }
+          git config user.name "harvard-watch"
+          git config user.email "harvard-watch@users.noreply.github.com"
+          git add data/integrity/harvard.json
+          git diff --cached --quiet && exit 0
+          git commit -q -m "Harvard watch: update"
+          for i in 1 2 3; do git pull -q --rebase && git push -q && exit 0; sleep 10; done
+          exit 1
