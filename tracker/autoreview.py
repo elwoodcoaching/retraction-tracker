@@ -24,10 +24,11 @@ from common import crossref, log, norm_doi, now_iso, openalex, today
 AUTO_PUBLISH = os.environ.get("AUTO_PUBLISH", "1") == "1"
 WAIT_DAYS = 14
 STALE_DAYS = 60
-SHOW = 5                 # per checker, so the list never holds more than 15
+SHOW = 5                 # per checker, so the list never holds more than 20
 LABEL = "tracker-list"
 TITLE = "Tracker: papers that need your decision"
-NAMES = {"main": "Social science and psychology", "shadow": "Publisher records, every field", "wide": "Vanished papers and quiet text edits"}
+NAMES = {"main": "Social science and psychology", "shadow": "Publisher records, every field", "wide": "Vanished papers and quiet text edits",
+         "harvard": "Harvard Dataverse, before and after the outage"}
 INTRO = ("Tick **Publish** or **Drop** under any paper. The tracker picks up your ticks on its next daily run, removes those papers and moves "
          "the next strongest ones up. Papers you leave alone go nowhere public.\n\n**Before publishing:** open the paper and check the change "
          "is real. The site says what changed, never why.\n")
@@ -42,9 +43,16 @@ def notices(m, doi):
     return [u for u in m.get("updated-by") or [] if norm_doi(u.get("DOI")) != doi]
 
 
+def dataset(item):
+    """A finding about a repository's own dataset. Crossref doesn't hold those, and there is no publisher's notice to wait for."""
+    return item["kind"] == "data" and item["doi"].startswith(("10.7910/", "10.3886/", "10.5061/", "10.17632/", "10.17605/"))
+
+
 def decide(item, m):
     """item: doi, kinds (list), sev, day, summary, detail. m: Crossref's record right now, or None."""
     doi, what = item["doi"], " ".join(item["kinds"] + [item["summary"] or ""]).lower()
+    if dataset(item):
+        return ("routine", "not judged within 60 days; kept on file") if age(item["day"]) > STALE_DAYS + WAIT_DAYS else ("ask", "")
     ghost = item["kind"] == "ghost"
     if m is None and not ghost and not doi.startswith("no-doi:"):
         return "wait", "Crossref could not be asked"
@@ -151,7 +159,7 @@ def lines(source, x):
     head = x["summary"] or ", ".join(x["kinds"]).capitalize() + " changed"
     link = f"https://doi.org/{x['doi']}" if not x["doi"].startswith("no-doi:") else None
     out.append(f"#### {md(x['title'], 160)}")
-    out.append(f"**{md(head)}** \u00b7 {md(x['journal'], 80) or 'journal unknown'} \u00b7 cited {x['cites']:,} times \u00b7 found {x['day'][:10]}" + (f" \u00b7 [open the paper]({link})" if link else ""))
+    out.append(f"**{md(head)}** \u00b7 {md(x['journal'], 80) or 'journal unknown'} \u00b7 cited {x['cites']:,} times \u00b7 found {x['day'][:10]}" + (f" \u00b7 [open the {'dataset' if dataset(x) else 'paper'}]({link})" if link else ""))
     for v in (d.get("what_changed") or [])[:3]:
         out.append(f"- {md(v)}")
     old = [a["author"]["display_name"] for a in (x["openalex"].get("authorships") or [])[:25]] if d.get("authors_after") else []
@@ -162,6 +170,13 @@ def lines(source, x):
     for k in ("proof_it_existed", "proof_it_is_gone", "authors_added", "authors_removed", "numbers_removed", "numbers_added", "page_status", "wording_similarity"):
         if d.get(k):
             out.append(f"- {k.replace('_', ' ')}: {md('; '.join(map(str, d[k])) if isinstance(d[k], list) else d[k])}")
+    if dataset(x):
+        for k in ("file", "version_before", "version", "released", "last_updated", "uploaded", "fingerprint_before", "fingerprint_now", "files", "sizes_before_only", "sizes_now_only",
+                  "title_before", "title_now", "authors_before", "authors_now", "file_sizes_before_only", "changed", "compared_with", "first_missing", "reason_given", "check_first"):
+            if d.get(k):
+                out.append(f"- {k.replace('_', ' ')}: {md('; '.join(map(str, d[k][:8])) if isinstance(d[k], list) else d[k])}")
+        if (x["evidence"] or {}).get("archived_page"):
+            out.append(f"- [archived copy from before the outage]({x['evidence']['archived_page']})")
     if d.get("abstract_after") and "abstract" in x["kinds"]:
         out.append(f"- abstract now: {md(d['abstract_after'])}")
     out += [f"- [ ] Publish <!-- {source}:{x['id']}:p -->", f"- [ ] Drop <!-- {source}:{x['id']}:d -->", ""]
@@ -250,7 +265,7 @@ def run(c, source):
     ask, looked = [], 0
     for x in items:
         sure = any("no separate notice after" in k for k in x["kinds"])
-        old = age(x["day"]) >= WAIT_DAYS
+        old = age(x["day"]) >= WAIT_DAYS or dataset(x)
         if not sure and not old:
             tally["wait"] = tally.get("wait", 0) + 1
             continue                      # nothing to decide yet, so don't spend a lookup
@@ -258,7 +273,7 @@ def run(c, source):
             tally["queued"] = tally.get("queued", 0) + 1
             continue
         looked += 1
-        m = None if x["doi"].startswith("no-doi:") else crossref("works/" + urllib.parse.quote(x["doi"], safe="/"))
+        m = None if x["doi"].startswith("no-doi:") or dataset(x) else crossref("works/" + urllib.parse.quote(x["doi"], safe="/"))
         v, why = decide(x, (m or {}).get("message"))
         tally[v] = tally.get(v, 0) + 1
         if v == "ask":

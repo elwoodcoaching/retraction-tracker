@@ -285,8 +285,10 @@ def run(c, minutes):
     d = conn()
     try:
         end = time.time() + 60 * minutes
-        extend_list(d, Budget(minutes * 0.7))
-        run_dataverse(c, d, Budget(max(0.5, (end - time.time()) / 60 * 0.6)))
+        # Harvard has its own job now (harvardwatch.py), so the time goes to the register of the other repositories
+        if os.environ.get("DW_HARVARD"):
+            extend_list(d, Budget(minutes * 0.7))
+            run_dataverse(c, d, Budget(max(0.5, (end - time.time()) / 60 * 0.6)))
         run_register(c, d, Budget(max(0.5, (end - time.time()) / 60)))
     finally:
         publish(c, d)
