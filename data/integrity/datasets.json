@@ -1,8 +1,8 @@
 {
- "updated": "2026-12-27T21:15:32Z",
+ "updated": "2026-12-28T21:21:24Z",
  "harvard": {
-  "listed": 9930,
-  "list_complete": false,
+  "listed": 98730,
+  "list_complete": true,
   "read_since_outage": 0,
   "missing_once": 0,
   "gone": 0,
@@ -10,7 +10,11 @@
   "list_sha256": "3ec05e743727ebe88b72ecac68149c63c73de72e79d73bfc75057fd59954d992"
  },
  "register": {
-  "Harvard Dataverse": null,
+  "Harvard Dataverse": {
+   "on": "2026-12-28",
+   "listed": 18709,
+   "rolls": 1
+  },
   "ICPSR": null,
   "Dryad": null,
   "Mendeley Data": null,
