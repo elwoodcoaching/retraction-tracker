@@ -1,0 +1,61 @@
+{
+ "updated": "2026-12-29T10:34:58Z",
+ "site_answering": "refusing us",
+ "read_me": "Leads are unreviewed differences between records, most with ordinary causes. They are not findings, and none is a claim about any person.",
+ "before": {
+  "nih_catalog": {
+   "on": "2026-12-29T07:12:20Z",
+   "records": 118620,
+   "sha256": "dd61cdc8290b9366806bcc95edabd8e4b0e3122c0b16d082573f69b866cbbad4"
+  },
+  "doi_registry": {
+   "on": "2026-12-29T09:54:26Z",
+   "records": 109956,
+   "sha256": "9b6dbad7c92daefd795bb46dea0d91be41a0104397fff0532de66e8a14812900"
+  },
+  "doi_registry_single_files": {
+   "on": "2026-12-29T09:54:25Z",
+   "records": 46336,
+   "sha256": "dd5895a1b731aa530a4ba57bbb0c9c39c8057d37a5cd34d9c7d257dcafaaec3b"
+  },
+  "doi_registry_size": {
+   "registry_says": 154569,
+   "last_pass_read": 156292,
+   "passes": 1
+  },
+  "progress": {
+   "nih": 118620,
+   "doi_registry": 109956
+  },
+  "archive": {
+   "datasets_checked": 0,
+   "pages_kept": 0,
+   "with_fingerprints": 0,
+   "file_fingerprints": 0
+  }
+ },
+ "after": {
+  "datasets_listed": 0,
+  "files_listed": 0,
+  "dataset_pass": null,
+  "file_pass": null,
+  "archived_fingerprints_compared": 0,
+  "file_sizes_compared": 0,
+  "version_histories_read": 0,
+  "file_lists": null,
+  "versions": null,
+  "doi_record_edits": {
+   "on": "2026-12-29",
+   "edited_since_outage": 8,
+   "same_version_changes": 0
+  },
+  "last_refusal": null,
+  "missing_once": 0,
+  "not_listed": null,
+  "waiting_for_a_second_look": 0,
+  "cleared_by_a_second_look": 0,
+  "held": {}
+ },
+ "approved": [],
+ "leads_for_review": {}
+}
