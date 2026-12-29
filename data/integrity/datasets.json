@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-28T21:21:24Z",
+ "updated": "2026-12-29T18:54:18Z",
  "harvard": {
   "listed": 98730,
   "list_complete": true,
@@ -15,9 +15,25 @@
    "listed": 18709,
    "rolls": 1
   },
-  "ICPSR": null,
-  "Dryad": null,
-  "Mendeley Data": null,
-  "OSF": null
+  "ICPSR": {
+   "on": "2026-12-29",
+   "listed": 21758,
+   "rolls": 1
+  },
+  "Dryad": {
+   "on": "2026-12-29",
+   "listed": 3756,
+   "rolls": 1
+  },
+  "Mendeley Data": {
+   "on": "2026-12-29",
+   "listed": 1634,
+   "rolls": 1
+  },
+  "OSF": {
+   "on": "2026-12-29",
+   "listed": 1942,
+   "rolls": 1
+  }
  }
 }
