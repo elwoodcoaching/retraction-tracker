@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-30T10:46:15Z",
+ "updated": "2026-12-30T18:50:10Z",
  "site_answering": "refusing us",
  "read_me": "Leads are unreviewed differences between records, most with ordinary causes. They are not findings, and none is a claim about any person.",
  "before": {
@@ -28,10 +28,10 @@
    "doi_registry": 109956
   },
   "archive": {
-   "datasets_checked": 304,
-   "pages_kept": 296,
-   "with_fingerprints": 284,
-   "file_fingerprints": 1807
+   "datasets_checked": 427,
+   "pages_kept": 416,
+   "with_fingerprints": 403,
+   "file_fingerprints": 2609
   }
  },
  "after": {
