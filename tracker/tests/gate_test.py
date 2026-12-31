@@ -4,6 +4,7 @@ os.environ["TRACKER_STATE"] = tempfile.mkdtemp(); os.environ["TRACKER_SITE_DATA"
 for k in ("TRACKER_REVIEW_REPO", "GITHUB_TOKEN"): os.environ.pop(k, None)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import common, notices, quiet, master, allfields, health, publish
+master.EXTRA = ""
 T = "Sleep and memory in older adults: a trial"
 
 # --- on arrival

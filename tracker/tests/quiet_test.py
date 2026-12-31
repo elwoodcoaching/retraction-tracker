@@ -3,6 +3,8 @@ import datetime as dt, os, sys, tempfile
 os.environ["TRACKER_STATE"] = tempfile.mkdtemp(); os.environ["TRACKER_SITE_DATA"] = tempfile.mkdtemp()
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import common, notices, quiet as Q
+import master
+master.EXTRA = ""
 
 def w(doi, title, **k):
     return dict({"DOI": doi, "title": [title], "type": "journal-article", "publisher": "P", "container-title": ["J"], "volume": "1", "issued": {"date-parts": [[2020]]}}, **k)

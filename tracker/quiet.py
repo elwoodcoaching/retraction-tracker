@@ -526,6 +526,10 @@ def publish(c, out=None):
     c.executescript(SCHEMA)
     if not kv_get(c, "quiet_seed"):
         return None
+    f = os.path.join(HERE, "seed", "notquiet.txt")          # in Retraction Watch after all, with no DOI or a different one: matched by title on 2026-12-31
+    if os.path.exists(f):
+        c.executemany("UPDATE quiet SET state='set aside' WHERE doi=?", [(x.strip(),) for x in open(f)])
+        c.commit()
     cut = (datetime.date.today() - datetime.timedelta(days=WAIT)).isoformat()
     on = "state='open' AND (since IS NULL OR since<=?)"
     q = lambda sql, *a: c.execute(sql, a).fetchall()

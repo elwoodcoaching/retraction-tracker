@@ -36,6 +36,8 @@ import time
 import urllib.error
 import urllib.request
 import common
+import master
+master.EXTRA = ""
 import publish
 real, naps, asked = (urllib.request.urlopen, time.sleep), [], []
 def shut(r, *a, **k):

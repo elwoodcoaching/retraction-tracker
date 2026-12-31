@@ -1,8 +1,10 @@
+import os
 """The master list: one entry per paper, honest dates, and nobody called retracted by mistake."""
 import datetime as dt, os, sys, tempfile
 os.environ["TRACKER_STATE"] = tempfile.mkdtemp(); os.environ["TRACKER_SITE_DATA"] = tempfile.mkdtemp()
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import common, notices, master, quiet
+master.EXTRA = ""       # the real additions would swamp a seven-paper test
 k = notices.true_kind
 T = "Sleep and memory in older adults: a trial"
 # what a notice really is
@@ -72,6 +74,14 @@ assert master.not_a_paper("SOGC Guideline Retirement Notice No. 1") == 1
 cr("10.1016/j.ejmg.2015.10.013", "10.1016/j.ejmg.2015.10.013", "2016-01-01"); rw("10.3109/19401736.2015.1033712", "2016-01-01"); rw("10.1136/gut.2007.128405", "2016-01-01")
 g = master.gather(c); assert "10.3109/19401736.2015.1033712" in g and "10.1016/j.ejmg.2015.10.013" not in g and "10.1136/gut.2007.128405" not in g
 c.execute("DELETE FROM rw WHERE target_doi IN ('10.3109/19401736.2015.1033712','10.1136/gut.2007.128405')"); c.execute("DELETE FROM notices WHERE notice_doi LIKE '10.1016/j.ejmg%'")
+# Retraction Watch has 2,200 IEEE papers with no DOI: same.csv supplies it, once, and the date it gives them isn't a retraction date
+if "10.1109/esiat.2010.5568976" in open(os.path.join(os.path.dirname(master.__file__), "seed", "same.csv")).read():
+    c.execute("INSERT INTO rwx(rid,date,title,publisher,reasons) VALUES('13473','2010-09-07','Discussion on teaching','IEEE: Institute','')")
+    old, master.EXTRA = master.EXTRA, os.path.join(os.path.dirname(master.__file__), "seed", "extra.csv")
+    g = master.gather(c); master.EXTRA = old; e = g["10.1109/esiat.2010.5568976"]
+    assert e["doi"] == "10.1109/esiat.2010.5568976" and "rw:13473" not in g and e["dates"] == {"RW": None}, e
+    c.execute("DELETE FROM rwx WHERE rid='13473'")
+    assert "10.12694/scpe.v26i3.4323" in g and g["10.12694/scpe.v26i3.4323"]["dates"]["CR"] == "2026-11-19"
 # withdrawn because it was out of date is not a retraction; withdrawn as out of date AND unreliable is
 rw("10.1/old", "2015-01-01", reasons="Withdrawn as Out of Date;"); cr("10.1/n7", "10.1/old", "2015-01-01"); rw("10.1/oldbad", "2015-01-01", reasons="Withdrawn as Out of Date;Unreliable Data;")
 g = master.gather(c); assert "10.1/old" not in g and "10.1/oldbad" in g

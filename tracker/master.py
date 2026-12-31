@@ -171,6 +171,8 @@ def gather(c):
             continue
         ts = target.get(nd) or []
         key = ts[0] if len(ts) == 1 else "rw:" + rid        # the publisher's notice names the paper Retraction Watch had no DOI for
+        if (publisher or "").startswith("IEEE") and (date or "") < "2013":
+            date = None                                     # the day the paper went online: see placeholder()
         put(key, key if len(ts) == 1 else None, date, "RW", title, journal, publisher, "Retract and Replace" in (reasons or ""))
         if pmid:
             bypmid[pmid] = key
@@ -188,6 +190,12 @@ def gather(c):
         for doi, title, journal, publisher in c.execute("SELECT doi, title, journal, publisher FROM quiet WHERE class='own' AND state IN ('open','noticed')"):
             if doi not in out and not junk(doi) and not_a_paper(title) != 1:
                 put(doi, doi, None, "CR", title, journal, publisher)      # when it was retitled is unknown: the day we saw it isn't the day it happened
+    # Papers no source links to a notice, found by going through every IEEE title and every Crossref retraction link on 2026-12-31.
+    if EXTRA and os.path.exists(EXTRA):
+        with open(EXTRA, newline="", encoding="utf-8") as fh:
+            for x in csv.DictReader(fh):
+                if x["doi"] not in out:
+                    put(x["doi"], x["doi"], x["date"] or None, "CR", x["title"], x["journal"], x["publisher"])
     # A record that is itself a notice is not a paper. Titles are on file for recent papers only; older ones were checked by hand.
     for doi, t in c.execute("SELECT doi, title FROM nfield WHERE title!=''").fetchall():
         if doi in out and set(out[doi]["dates"]) == {"CR"} and NOTICE.match(t):
@@ -223,7 +231,9 @@ def gather(c):
     for d in [d for d, main in pairs if not main]:          # withdrawn corrigenda, journal tests, retired guidance: read one by one
         out.pop(d, None)
     for other, main in pairs:
-        if other in out and main in out and other != main:
+        if other.startswith("rw:") and other in out and main and main not in out:
+            out[main] = {**out.pop(other), "doi": main}     # Retraction Watch has the paper but not its DOI
+        elif other in out and main in out and other != main:
             e = out.pop(other)
             for s, d in e["dates"].items():
                 out[main]["dates"][s] = min((x for x in (out[main]["dates"].get(s), d) if x), default=None)
@@ -242,6 +252,7 @@ def gather(c):
     return out
 
 
+EXTRA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed", "extra.csv")
 VERSION = re.compile(r"^(10\.1002/14651858\.\w+?|10\.12688/\w+\.\d+|10\.21203/[\w.\-]+?)(?:\.pub\d+|\.\d+|/v\d+)?$")
 
 
