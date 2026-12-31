@@ -13,6 +13,7 @@ import urllib.request
 
 FEDERAL_IDS = set(json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "federal_funders.json"))))
 
+import common
 import funders_adj
 import insights
 import federal_rates
@@ -187,6 +188,7 @@ def retraction_detail(c):
     z = kv_get(c, "zombie")
     if not z or z.get("on", "") < (datetime.date.today() - datetime.timedelta(days=7)).isoformat():
         total = papers = 0
+        missed = common.MISSED
         when = {r[0]: int(r[1][:4]) for r in rows}
         dois = list(when)
         for i in range(0, len(dois), 50):
@@ -197,7 +199,8 @@ def retraction_detail(c):
                 total += a
                 papers += a > 0
         z = {"on": today(), "citations": total, "papers": papers, "retracted": len(rows)}
-        kv_set(c, "zombie", z)
+        if common.MISSED == missed:          # a count made while a service was down is shown nowhere and redone tomorrow
+            kv_set(c, "zombie", z)
     return {"reasons_yearly": sorted(yearly.values(), key=lambda x: x["year"]),
             "older": sorted(old.values(), key=lambda x: x["year"]), "top_retracted": toplist,
             "zombie": {k: v for k, v in z.items() if k != "on"}}
@@ -485,10 +488,17 @@ def all_fields(c):
             "tagged": c.execute("SELECT COUNT(*) FROM nfield WHERE domain IS NOT NULL").fetchone()[0]}
 
 
+NEEDS_WEB = ("retractions", "funders", "federal", "prominent")     # built partly from live look-ups, so half an answer is worse than last week's
+
+
 def safe(name, fn, *args):
     """Build one section; if it fails (e.g. the database is still filling in), keep the last published version."""
     try:
-        return fn(*args)
+        before = common.MISSED
+        out = fn(*args)
+        if name in NEEDS_WEB and common.MISSED > before and PREV.get(name):
+            raise RuntimeError("a service it needs was not answering")
+        return out
     except Exception as e:
         log(f"publish: section {name} failed ({type(e).__name__}: {e}); keeping the last published version")
         return PREV.get(name) if name != "funders_adjusted" else (PREV.get("funders") or {}).get("adjusted")
@@ -513,6 +523,7 @@ def run():
             PREV = json.load(f)
     except Exception:
         PREV = {}
+    common.Budget(18)         # a fresh clock: nothing below may wait past it, so the summary is always written
     c = db()
     import master
     c.executescript(master.SCHEMA)

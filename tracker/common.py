@@ -38,7 +38,22 @@ def _left():
     return None if DEADLINE is None else DEADLINE - time.time()
 
 
+MAX_NAP = 120      # no single wait is longer than this
+CLOSED = {}        # host -> when it will answer again, for a service that says "come back in hours"
+MISSED = 0         # requests given up on, so a caller can tell a short answer from an empty one
+
+
+def _host(url):
+    return urllib.parse.urlsplit(url).netloc
+
+
+def _missed():
+    global MISSED
+    MISSED += 1
+
+
 def _nap(sec):
+    sec = min(sec, MAX_NAP)
     left = _left()
     time.sleep(max(0, min(sec, left - 3)) if left is not None else sec)
 
@@ -56,7 +71,8 @@ def get(url, params=None, headers=None, timeout=90, tries=6, raw=False, method="
     delay = 3
     for attempt in range(tries):
         left = _left()
-        if left is not None and left < 5:
+        if (left is not None and left < 5) or CLOSED.get(_host(url), 0) > time.time():
+            _missed()
             return None  # this step's time is up: stop asking, let the step save and exit
         try:
             if left is not None:
@@ -72,6 +88,11 @@ def get(url, params=None, headers=None, timeout=90, tries=6, raw=False, method="
             # OpenAlex answers 403 when a client goes over its rate, so retry it there.
             if e.code in (429, 500, 502, 503, 504) or (e.code == 403 and "api.openalex.org" in url):
                 wait = e.headers.get("Retry-After")
+                if wait and wait.isdigit() and int(wait) > 300:   # the day's allowance is used up: do without it, don't wait for it
+                    CLOSED[_host(url)] = time.time() + int(wait)
+                    log(f"{_host(url)} is closed to us for {int(wait) // 60} minutes; going on without it")
+                    _missed()
+                    return None
                 _nap(float(wait) if wait and wait.isdigit() else delay)
                 delay = min(delay * 2, 120)
                 continue
@@ -81,6 +102,7 @@ def get(url, params=None, headers=None, timeout=90, tries=6, raw=False, method="
         except Exception:
             _nap(delay)
             delay = min(delay * 2, 120)
+    _missed()
     return None
 
 

@@ -28,3 +28,29 @@ assert health.log_problems(quiet, "Main") == [], health.log_problems(quiet, "Mai
 loud = health.log_problems("\n".join([L("Full-text changes", "Traceback (most recent call last):"), L("Full-text changes", "KeyError: 'doi'"), L("Full-text changes", "##[error]Process completed with exit code 1.")]), "Main")
 assert loud == ["Main: “Full-text changes” failed. KeyError: 'doi'"], loud
 print("health check: all cases passed")
+
+# a service that says "come back in 17 hours" is skipped, never waited for, and what depended on it keeps its last version
+import email.message
+import io
+import time
+import urllib.error
+import urllib.request
+import common
+import publish
+real, naps, asked = (urllib.request.urlopen, time.sleep), [], []
+def shut(r, *a, **k):
+    asked.append(1)
+    h = email.message.Message(); h["Retry-After"] = "61200"
+    raise urllib.error.HTTPError(r.full_url, 429, "too many", h, io.BytesIO(b""))
+urllib.request.urlopen, time.sleep = shut, naps.append
+common.DEADLINE = None
+assert common.openalex("works") is None and common.openalex("works") is None
+assert not naps and len(asked) == 1, "one refusal is enough"
+common.CLOSED.clear(); common._nap(5000); assert naps == [common.MAX_NAP]
+publish.PREV = {"federal": "last week's", "notices": "old"}
+assert publish.safe("federal", lambda: common.openalex("works") or "half") == "last week's"
+common.CLOSED.clear()
+assert publish.safe("notices", lambda: common.openalex("works") or "fresh") == "fresh"
+urllib.request.urlopen, time.sleep = real
+common.CLOSED.clear()
+print("stalled service: all cases passed")
