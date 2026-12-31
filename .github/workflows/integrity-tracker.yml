@@ -52,20 +52,8 @@ jobs:
           fi
 
       - name: Restore the tracker database
-        run: |
-          mkdir -p state
-          if gh release view tracker-state >/dev/null 2>&1; then
-            gh release download tracker-state --dir state --pattern '*.enc' --clobber || true
-            for f in state/*.enc; do
-              [ -e "$f" ] || continue
-              openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:STATE_KEY -in "$f" -out "${f%.enc}"
-              rm "$f"
-              zstd -d -q --rm "${f%.enc}"
-            done
-          else
-            echo "First run: starting with an empty database."
-          fi
-          ls -la state
+        run: bash tracker/state.sh restore tracker-state state
+        timeout-minutes: 30
 
       # Each step has a time budget and a hard time limit; together they stay well under
       # GitHub's 6-hour cap, so the database is always saved and the site data committed.
@@ -85,29 +73,14 @@ jobs:
         timeout-minutes: 40
 
       - name: Checkpoint (save the database so far)
-        if: always()
-        run: |
-          cd state
-          ls *.sqlite >/dev/null 2>&1 || { echo "No database yet, nothing to save."; exit 0; }
-          for f in *.sqlite; do
-            sqlite3 "$f" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-            zstd -q -T0 -10 -f "$f" -o "$f.zst"
-            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_KEY -in "$f.zst" -out "$f.zst.enc"
-            rm -f "$f.zst"
-          done
-          gh release view tracker-state >/dev/null 2>&1 || \
-            gh release create tracker-state --title "Integrity tracker state" \
-              --notes "Encrypted working database for the integrity tracker. Updated daily by the workflow." --latest=false
-          gh release upload tracker-state *.sqlite.zst.enc --clobber
-          rm -f *.enc
-          echo "Saved: $(ls *.sqlite | tr '\n' ' ')"
-        timeout-minutes: 10
+        run: bash tracker/state.sh save tracker-state state "Integrity tracker state"
+        timeout-minutes: 15
         continue-on-error: true
 
       - name: Publisher metadata changes
         working-directory: tracker
         env: { TRACKER_STATE: ../state }
-        run: python metawatch.py 20 20
+        run: python metawatch.py 14 12
         continue-on-error: true
         timeout-minutes: 30
 
@@ -185,26 +158,12 @@ jobs:
         env: { TRACKER_STATE: ../state, TRACKER_SITE_DATA: ../data/integrity }
         run: python publish.py
         continue-on-error: true
-        timeout-minutes: 30
+        timeout-minutes: 55
 
       - name: Save the tracker database (encrypted)
         if: always()
-        run: |
-          cd state
-          ls *.sqlite >/dev/null 2>&1 || { echo "No database yet, nothing to save."; exit 0; }
-          for f in *.sqlite; do
-            sqlite3 "$f" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-            zstd -q -T0 -10 -f "$f" -o "$f.zst"
-            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_KEY -in "$f.zst" -out "$f.zst.enc"
-            rm -f "$f.zst"
-          done
-          gh release view tracker-state >/dev/null 2>&1 || \
-            gh release create tracker-state --title "Integrity tracker state" \
-              --notes "Encrypted working database for the integrity tracker. Updated daily by the workflow." --latest=false
-          gh release upload tracker-state *.sqlite.zst.enc --clobber
-          rm -f *.enc
-          echo "Saved: $(ls *.sqlite | tr '\n' ' ')"
-        timeout-minutes: 10
+        run: bash tracker/state.sh save tracker-state state "Integrity tracker state"
+        timeout-minutes: 15
 
       - name: Commit site data
         if: always()
