@@ -42,7 +42,7 @@ def _author_works(aid):
 def retracted(c):
     return [r[0] for r in c.execute("""SELECT DISTINCT d FROM (
         SELECT target_doi d FROM notices WHERE kind IN ('Retraction','Withdrawal','Removal')
-        UNION SELECT target_doi FROM rw WHERE nature='Retraction') x JOIN scope s ON s.doi=x.d""")]
+        UNION SELECT target_doi FROM rw WHERE nature='Retraction' UNION SELECT doi FROM retracted WHERE doi IS NOT NULL) x JOIN scope s ON s.doi=x.d""")]
 
 
 def run(minutes, workers=4):

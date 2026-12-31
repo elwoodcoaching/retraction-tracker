@@ -197,7 +197,7 @@ def walk_day(c, b, day, live):
         for it in items:
             if norm_doi(it.get("DOI")):
                 handle(c, st, fingerprint(it), live)
-        cur = d["message"].get("next-cursor") if len(items) == 1000 else None
+        cur = d["message"].get("next-cursor") if len(items) >= 900 else None
         if not cur:
             w, cur = w + 1, "*"
         kv_set(c, f"pos_{day}", [w, cur])

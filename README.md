@@ -33,6 +33,8 @@ write. Copy the token into the `REVIEW_TOKEN` secret here.
 | Step | Script | Time budget |
 | --- | --- | --- |
 | Announced notices from Crossref and Retraction Watch (corrections, retractions, withdrawals, removals, concerns) | `notices.py` | 30 min |
+| One master list of retracted papers from Crossref, Retraction Watch and PubMed, each counted once; every retraction figure on the site reads it | `master.py` (runs inside `notices.py`) | seconds |
+| Papers pulled quietly: marked retracted or withdrawn with no separate notice, listed by PubMed or Retraction Watch but not by the publisher, and notices nobody linked to their paper | `quiet.py` (runs inside `notices.py`) | 6 of those min |
 | List of papers in scope from OpenAlex (about 10.8 million) | `scope.py` | 50 min |
 | Publisher metadata re-filed with Crossref, compared with the last copy | `metawatch.py` | 35 + 35 min |
 | Full text of widely cited open-access papers, two rereads for every new paper; prominent papers and repeat-retraction authors' papers first | `textwatch.py` | 60 min |
@@ -60,7 +62,7 @@ starts over.
 | Job | Covers | Finds |
 | --- | --- | --- |
 | Integrity tracker | Notices in every field; text and page checks in social science and psychology | Announced retractions and corrections, quiet text edits |
-| Shadow watch (`globalwatch.py`) | Every journal article and conference paper in Crossref | Records quietly changed; papers marked retracted with no separate notice after 60 days |
+| Shadow watch (`globalwatch.py`) | Every journal article and conference paper in Crossref | Records quietly changed; papers marked retracted with no separate notice after 60 days (shown in the "Pulled quietly" table) |
 | Wide watch (`widewatch.py`) | Papers in the 200 journals with the most retractions, and the most-cited papers in every field | Pages, PDFs and DOI records that vanish or gain a label; pages already gone when first checked |
 | Vanished papers (`ghosts.py`, runs inside the wide watch) | A daily count of papers in every journal Crossref lists; weekly full lists for the 150 journals with the highest retraction rates | Papers dropped from an index, papers missing from a journal's page and DOI numbering, including in old issues |
 | Quiet edits (`deepread.py`, runs beside the wide watch) | PubMed Central's daily list of about 9 million papers; sentence-level fingerprints of up to 200,000 most-cited archive papers, 100,000 most-cited web PDFs and 2,000 new papers a day | Changed numbers, reversed findings, author and disclosure changes, papers removed from the archive |
@@ -79,8 +81,9 @@ one weeks earlier.
 `autoreview.py` runs at the end of each job and decides what happens to every flag:
 
 - **Routine or settled** (a typo, a batch refiling, a notice that has since appeared): set aside, with the reason kept.
-- **Published automatically**, in one case only: the publisher's own record says the paper is retracted, and after 60
-  days there is still no separate notice. Set `AUTO_PUBLISH=0` in the shadow watch to turn this off.
+- **Pulled quietly**: papers the public record already settles go straight into the site's "Pulled quietly" table, from
+  `quiet.py`, after 60 days: marked retracted or withdrawn with no separate notice, or listed as retracted by PubMed or
+  Retraction Watch while the publisher's own record shows nothing. An entry comes off when a notice is linked.
 - **Needs a person:** the strongest few go on one standing issue in the private site repo, "Tracker: papers that need
   your decision". Tick **Publish** or **Drop** under each. Publishers get 14 days to post a notice before a paper is listed.
 
@@ -129,6 +132,8 @@ Federal Register and GDELT need no key. GDELT allows one request every five seco
   group, so a concern is never reported as a proven fabrication.
 - **Self-referential notices**: some publishers mark a retracted paper as its
   own notice, dated with the paper's publication date. These are left undated.
+- Retraction Watch enters the paper's own date when a notice has none, and the posting date for about 7,200 IEEE conference
+  papers from 2009-2012. `master.placeholder` ignores both, so those papers have no date unless another source gives one.
 - **Retractions Report**: an up or down arrow appears only when the change from
   the previous 30 days is larger than chance (exact test, p < 0.05).
 

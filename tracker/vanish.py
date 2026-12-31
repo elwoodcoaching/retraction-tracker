@@ -20,7 +20,7 @@ import json
 import re
 import sys
 
-from common import kv_get, kv_set, Budget, db, get, log, norm_doi, notice_since, now_iso, openalex, today
+from common import whole_site_gone, kv_get, kv_set, Budget, db, get, log, norm_doi, notice_since, now_iso, openalex, today
 
 WORD = re.compile(r"[a-z0-9]+")
 STOP = set("a an the of and or in on for to with by from at as is are was were be this that its their our "
@@ -217,7 +217,8 @@ def pages(c, b, per_run=4000, workers=6):
                           "VALUES(?,?,?,?,?,COALESCE((SELECT logged FROM landing WHERE doi=?),0))",
                           (doi, now_iso(), st, strikes, first, doi))
                 if strikes >= 3 and not notice_since(c, doi, "1900-01-01", 0):
-                    if not c.execute("SELECT logged FROM landing WHERE doi=?", (doi,)).fetchone()[0]:
+                    if not c.execute("SELECT logged FROM landing WHERE doi=?", (doi,)).fetchone()[0] \
+                            and not whole_site_gone(c, "landing", doi, ("missing", "gone-text")):
                         c.execute("""INSERT INTO changes(doi,kind,detected,severity,summary,detail,evidence)
                                      VALUES(?,?,?,?,?,?,?)""",
                                   (doi, "vanished", now_iso(), 3, "Paper's page gone, with no notice on record",

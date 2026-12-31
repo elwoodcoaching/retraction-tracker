@@ -73,7 +73,7 @@ def http(url, method="GET", accept="text/html,application/xhtml+xml,*/*;q=0.8", 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read(max_bytes) if method == "GET" else b""
-            st = "blocked" if looks_blocked(body) else "ok"
+            st = "blocked" if looks_blocked(body) else "error" if looks_down(body) or (method == "GET" and not body.strip()) else "ok"
             return st, r.status, r.geturl(), body
     except urllib.error.HTTPError as e:
         body = b""
@@ -83,7 +83,7 @@ def http(url, method="GET", accept="text/html,application/xhtml+xml,*/*;q=0.8", 
             pass
         if e.code in (404, 410):
             return "missing", e.code, getattr(e, "url", url) or url, body
-        if e.code in (401, 403, 405, 406, 429, 451, 503, 999) or looks_blocked(body):
+        if e.code in (401, 403, 405, 406, 429, 451, 999) or looks_blocked(body):   # a plain 503 is an outage, not a refusal
             return "blocked", e.code, url, body
         return "error", e.code, url, body
     except Exception:
@@ -91,13 +91,34 @@ def http(url, method="GET", accept="text/html,application/xhtml+xml,*/*;q=0.8", 
         return ("late" if left is not None and left < 8 else "error"), None, url, b""
 
 
-BLOCK_MARKS = (b"cf-chl", b"challenge-platform", b"just a moment", b"captcha", b"are you a robot",
+BLOCK_MARKS = (b"client challenge", b"cf-chl", b"challenge-platform", b"just a moment", b"captcha", b"are you a robot",
                b"access denied", b"request unsuccessful", b"incapsula", b"perimeterx", b"enable javascript and cookies")
 
 
 def looks_blocked(body):
     head = (body or b"")[:60000].lower()
     return any(m in head for m in BLOCK_MARKS) and len(head) < 60000 and b"citation_title" not in head
+
+
+OUTAGE = re.compile(rb"scheduled maintenance|(site|service|system|server|we are|currently|temporarily)[^<]{0,40}(maintenance|unavailable|offline)|"
+                    rb"be back (soon|shortly)|experiencing (technical|some) (difficulties|issues)|service interruption|bad gateway|gateway time-?out", re.I)
+
+
+def looks_down(body):
+    """A short page about an outage, served as if all were well. A real paper's page names the paper in its meta tags."""
+    head = (body or b"")[:60000]
+    return b"citation_title" not in head and len(head) < 20000 and bool(OUTAGE.search(head))
+
+
+def site_page(c, title_h):
+    """Is this "title" shared by several papers? Then it was a page about the site, never the paper's own title."""
+    known = common.kv_get(c, "pw_site_titles") or []
+    if title_h in known:
+        return True
+    if c.execute("SELECT COUNT(*) FROM (SELECT 1 FROM pw_page WHERE title_h=? LIMIT 4)", (title_h,)).fetchone()[0] < 4:
+        return False
+    common.kv_set(c, "pw_site_titles", (known + [title_h])[-500:])
+    return True
 
 
 # ---------------------------------------------------------------- parsing
@@ -376,7 +397,7 @@ def run_handles(c, b, workers=8, batch=400):
                                  ON CONFLICT(doi) DO UPDATE SET checked=excluded.checked, state='missing',
                                  strikes=excluded.strikes, first_bad=excluded.first_bad""",
                               (doi, now_iso(), old_url, None, "missing", strikes, first_bad, old_url))
-                    if strikes >= 2 and old_url and not has_notice(c, doi):
+                    if strikes >= 2 and old_url and not has_notice(c, doi) and not common.whole_site_gone(c, "pw_handle", doi, ("missing",)):
                         log_change(c, doi, "doi", 3, "DOI record deleted, with no notice on record",
                                    {"was_pointing_to": old_url, "first_seen_missing": first_bad, "checks": strikes},
                                    {"doi_link": f"https://doi.org/{doi}", "archived_copy": wayback_recent(old_url, 3650)},
@@ -449,7 +470,8 @@ def already_gone(c, doi, code, now):
     first_bad = first_bad or now
     c.execute("""INSERT OR REPLACE INTO pw_page(doi,checked,first_seen,status,state,strikes,first_bad)
                  VALUES(?,?,?,?,'missing-at-start',?,?)""", (doi, now, first_seen or now, code, strikes, first_bad))
-    if strikes < 2 or already(c, doi, "gone-before") or has_notice(c, doi):
+    if strikes < 2 or already(c, doi, "gone-before") or has_notice(c, doi) \
+            or common.whole_site_gone(c, "pw_page", doi, ("missing", "missing-at-start")):
         return
     h_ = c.execute("SELECT url FROM pw_handle WHERE doi=?", (doi,)).fetchone()
     copy = (h_ and h_[0] and wayback_recent(h_[0], 36500)) or wayback_recent(f"https://doi.org/{doi}", 36500)
@@ -467,6 +489,17 @@ def run_pages(c, b, per_run=6000, workers=6, margin=45):
         common.kv_set(c, "pw_late_fixed", 1)
         c.commit()
         log(f"pagewatch: {n} papers that were never really checked put back in the queue")
+    # One-time clean-up: during Springer Nature's outage (Dec. 24-29, 2026) its "service unavailable" pages were recorded
+    # as refusals. That set the papers aside for 30 days, and could put the whole publisher on the skip list.
+    if not common.kv_get(c, "pw_503_fixed"):
+        n = c.execute("DELETE FROM pw_page WHERE status>=500 AND title_h IS NULL").rowcount
+        n += c.execute("UPDATE pw_page SET checked='2000-01-01T00:00:00' WHERE status>=500").rowcount
+        # Nature's robot check is a tiny page titled "Client Challenge" that answers 200, so it was taken for the paper.
+        # Left alone, the paper's real title would later look like a title change.
+        n += c.execute("DELETE FROM pw_page WHERE title='Client Challenge'").rowcount
+        common.kv_set(c, "pw_503_fixed", 1)
+        c.commit()
+        log(f"pagewatch: {n} papers visited during an outage put back in the queue")
     todo = due(c, "pw_page", per_run)
     log(f"pagewatch: {len(todo)} paper pages due")
     with cf.ThreadPoolExecutor(workers) as ex:
@@ -477,9 +510,12 @@ def run_pages(c, b, per_run=6000, workers=6, margin=45):
                 if st == "late":
                     continue
                 if st in ("blocked", "error"):
+                    # An outage says nothing about the paper, so look again in two days, not next month.
+                    outage = st == "error" and code is not None and code >= 500
+                    seen = (datetime.datetime.utcnow() - datetime.timedelta(days=COLD_DAYS - 2)).isoformat() if outage else now_iso()
                     c.execute("""INSERT INTO pw_page(doi,checked,first_seen,status,state) VALUES(?,?,?,?,?)
                                  ON CONFLICT(doi) DO UPDATE SET checked=excluded.checked, status=excluded.status""",
-                              (doi, now_iso(), now_iso(), code, st))
+                              (doi, seen, now_iso(), code, st))
                     continue
                 prev = c.execute("""SELECT title, title_h, authors_h, n_authors, pdf_url, pdf_state, banners, data_links,
                                     strikes, pdf_strikes, first_bad, checked, archived, state, final_url
@@ -513,7 +549,7 @@ def run_pages(c, b, per_run=6000, workers=6, margin=45):
                     first_bad = first_bad or now
                     c.execute("UPDATE pw_page SET checked=?, status=?, state='missing', strikes=?, first_bad=? WHERE doi=?",
                               (now, code, strikes, first_bad, doi))
-                    if strikes >= 2 and not notice:
+                    if strikes >= 2 and not notice and not common.whole_site_gone(c, "pw_page", doi, ("missing", "missing-at-start")):
                         log_change(c, doi, "page", 3, "Paper's page removed, with no notice on record",
                                    {"page_status": code, "first_seen_missing": first_bad, "checks": strikes, "title": ptitle},
                                    ev, "removed-page")
@@ -535,7 +571,7 @@ def run_pages(c, b, per_run=6000, workers=6, margin=45):
                 elif pdf_state == "ok":
                     pdf_strikes = 0
                 # 4. Title or authors changed on the page.
-                if p["is_article"] and not notice:
+                if p["is_article"] and not notice and not site_page(c, ptitle_h):
                     if ptitle_h and p["title_h"] and ptitle_h != p["title_h"]:
                         log_change(c, doi, "page", 2, "Title changed on the paper's page",
                                    {"was": ptitle, "now": p["title"]},

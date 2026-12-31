@@ -361,6 +361,11 @@ KGROUP = {"Retraction": "retractions", "Partial retraction": "retractions", "Con
           "Withdrawal": "withdrawals", "Removal": "withdrawals", "Correction": "corrections"}
 
 
+CONCERNS = """SELECT target_doi, MIN(date) FROM (
+    SELECT target_doi, date FROM notices WHERE kind='Concern' AND date IS NOT NULL
+    UNION ALL SELECT target_doi, date FROM rw WHERE nature='Expression of concern' AND date IS NOT NULL) GROUP BY target_doi"""
+
+
 def monthly_by_field(c, months=12):
     """Corrections, retractions and expressions of concern per finished month, for every field and each domain.
     Each correction notice counts once per paper; a retraction or concern counts once per paper, at its first date.
@@ -376,7 +381,7 @@ def monthly_by_field(c, months=12):
     ym.reverse()
     dom = {d: v for d, v in c.execute("SELECT doi, domain FROM nfield WHERE domain IS NOT NULL")}
     dom.update({d: "Social Sciences" for d, in c.execute("""SELECT s.doi FROM scope s WHERE s.doi IN
-        (SELECT target_doi FROM notices UNION SELECT target_doi FROM rw)""")})
+        (SELECT target_doi FROM notices UNION SELECT target_doi FROM rw UNION SELECT doi FROM retracted WHERE doi IS NOT NULL)""")})
     out = {k: {x: [0, 0, 0] for x in ym} for k in ["All"] + DOMAIN_ORDER}
 
     def add(doi, date, i):
@@ -387,12 +392,15 @@ def monthly_by_field(c, months=12):
                 out[dom[doi]][x][i] += 1
     for doi, d in c.execute("SELECT DISTINCT target_doi, date FROM notices WHERE kind='Correction' AND date >= ?", (ym[0],)):
         add(doi, d, 0)
-    for i, kind, nature in ((1, "Retraction", "Retraction"), (2, "Concern", "Expression of concern")):
-        for doi, d in c.execute("""SELECT target_doi, MIN(date) FROM (
-              SELECT target_doi, date FROM notices WHERE kind=? AND date IS NOT NULL
-              UNION ALL SELECT target_doi, date FROM rw WHERE nature=? AND date IS NOT NULL) GROUP BY target_doi""", (kind, nature)):
-            add(doi, d, i)
-    return {"months": ym, "fields": {k: [v[x] for x in ym] for k, v in out.items()}}
+    for doi, d in c.execute("SELECT COALESCE(doi, key), date FROM retracted WHERE date IS NOT NULL"):
+        add(doi, d, 1)
+    for doi, d in c.execute(CONCERNS):
+        add(doi, d, 2)
+    # Months already published stay, so the chart's history keeps growing after they leave this 12-month window.
+    old = ((PREV.get("all_fields") or {}).get("monthly")) or {}
+    past = [i for i, x in enumerate(old.get("months") or []) if x < ym[0]]
+    keep = {k: [old["fields"][k][i] for i in past] if k in (old.get("fields") or {}) else [[0, 0, 0]] * len(past) for k in out}
+    return {"months": [old["months"][i] for i in past] + ym, "fields": {k: keep[k] + [v[x] for x in ym] for k, v in out.items()}}
 
 
 def all_fields(c):
@@ -402,11 +410,22 @@ def all_fields(c):
     rows = c.execute("""
         SELECT n.date, n.kind, n.target_doi, 'Social Sciences', t.title, j.name, s.cites FROM notices n
           JOIN scope s ON s.doi=n.target_doi LEFT JOIN titles t ON t.doi=n.target_doi LEFT JOIN src j ON j.src=s.src
-          WHERE n.date >= ? AND n.date <= date('now')
+          WHERE n.kind!='Retraction' AND n.date >= ? AND n.date <= date('now')
+        UNION ALL
+        SELECT r.date, 'Retraction', r.doi, 'Social Sciences', COALESCE(t.title, r.title), COALESCE(j.name, r.journal), s.cites FROM retracted r
+          JOIN scope s ON s.doi=r.doi LEFT JOIN titles t ON t.doi=r.doi LEFT JOIN src j ON j.src=s.src
+          WHERE r.date >= ? AND r.date <= date('now')
+        UNION ALL
+        SELECT r.date, 'Retraction', r.doi, f.domain, COALESCE(NULLIF(f.title,''), r.title), COALESCE(NULLIF(f.journal,''), r.journal), f.cites FROM retracted r
+          JOIN nfield f ON f.doi=r.doi WHERE r.date >= ? AND r.date <= date('now') AND f.domain IS NOT NULL
+          AND r.doi NOT IN (SELECT doi FROM scope)
         UNION ALL
         SELECT n.date, n.kind, n.target_doi, f.domain, f.title, COALESCE(NULLIF(f.journal,''), n.journal), f.cites FROM notices n
-          JOIN nfield f ON f.doi=n.target_doi WHERE n.date >= ? AND n.date <= date('now') AND f.domain IS NOT NULL""",
-                     (since, since)).fetchall()
+          JOIN nfield f ON f.doi=n.target_doi WHERE n.kind!='Retraction' AND n.date >= ? AND n.date <= date('now') AND f.domain IS NOT NULL
+          AND n.target_doi NOT IN (SELECT doi FROM scope)""", (since,) * 4).fetchall()
+    # A retracted paper's own retraction notice, filed as a correction, must not show it as merely corrected.
+    pulled = {(r[2], r[0]) for r in rows if r[1] == "Retraction"}
+    rows = [r for r in rows if r[1] != "Correction" or (r[2], r[0]) not in pulled]
     today_ = datetime.date.today()
     # Only publish once nearly every paper in the past month's notices has a field; until then the page
     # keeps its social-science board rather than showing partial counts as if they were complete.
@@ -422,11 +441,10 @@ def all_fields(c):
     dom_of = dict(c.execute("SELECT doi, domain FROM nfield WHERE domain IS NOT NULL").fetchall())
     dom_of.update((d, "Social Sciences") for (d,) in c.execute(
         "SELECT target_doi FROM notices WHERE target_doi IN (SELECT doi FROM scope) UNION "
-        "SELECT target_doi FROM rw WHERE target_doi IN (SELECT doi FROM scope)"))
-    first = {g: dict(c.execute("""SELECT target_doi, MIN(date) FROM (
-              SELECT target_doi, date FROM notices WHERE kind=? AND date IS NOT NULL
-              UNION ALL SELECT target_doi, date FROM rw WHERE nature=? AND date IS NOT NULL) GROUP BY target_doi""", kn).fetchall())
-             for g, kn in (("retractions", ("Retraction", "Retraction")), ("concerns", ("Concern", "Expression of concern")))}
+        "SELECT target_doi FROM rw WHERE target_doi IN (SELECT doi FROM scope) UNION "
+        "SELECT doi FROM retracted WHERE doi IN (SELECT doi FROM scope)"))
+    first = {"retractions": dict(c.execute("SELECT COALESCE(doi, key), date FROM retracted WHERE date IS NOT NULL").fetchall()),
+             "concerns": dict(c.execute(CONCERNS).fetchall())}
     every = c.execute("SELECT kind, target_doi, date FROM notices WHERE date >= ? AND date <= date('now')", (since,)).fetchall()
     counts, recent = {}, {}
     for dom in ["All"] + DOMAIN_ORDER:
@@ -451,9 +469,16 @@ def all_fields(c):
     if need:
         ensure_titles(c, list(need))
     tt = {d: t for d, t in c.execute("SELECT doi, title FROM titles WHERE doi IN (%s)" % ",".join("?" * len(need)), list(need))} if need else {}
-    out = {k: [{"date": d, "kind": kd, "doi": doi, "domain": dm, "title": t or tt.get(doi, ""), "journal": j or ""}
+    import allfields
+    why = {}
+    for doi in {r[2] for v in recent.values() for r in v}:
+        rs = c.execute("SELECT reasons FROM rw WHERE target_doi=? AND nature IN ('Retraction','Expression of concern') ORDER BY nature='Retraction' DESC, date DESC LIMIT 1", (doi,)).fetchone()
+        if rs and allfields.plain(rs[0])[0]:
+            why[doi] = allfields.plain(rs[0])[0]
+    out = {k: [{"date": d, "kind": kd, "doi": doi, "domain": dm, "title": t or tt.get(doi, ""), "journal": j or "", **({"why": why[doi]} if doi in why and kd != "Correction" else {})}
                for d, kd, doi, dm, t, j, _ in v] for k, v in recent.items()}
-    return {"domains": DOMAIN_ORDER, "counts": counts, "recent": out, "monthly": monthly_by_field(c),
+    import master
+    return {"domains": DOMAIN_ORDER, "sources": master.sources(c), "counts": counts, "recent": out, "monthly": monthly_by_field(c),
             "batches": sorted((dict(v, notice=k) for k, v in (kv_get(c, "batches") or {}).items()
                                if (v.get("registered") or "") >= since), key=lambda v: v["registered"], reverse=True)[:20],
             "own_record_only": c.execute("SELECT COUNT(DISTINCT target_doi) FROM notices WHERE notice_doi=target_doi AND date>=?", (since,)).fetchone()[0],
@@ -471,12 +496,26 @@ def safe(name, fn, *args):
 
 def run():
     global PREV
+    try:                      # every-field figures, once a week; on any trouble the last published file stays
+        import allfields
+        import master as m_
+        c0 = db()
+        c0.executescript(m_.SCHEMA)
+        bad = m_.problems(c0)
+        c0.close()
+        if bad:
+            raise RuntimeError("the master list failed its checks: " + "; ".join(bad)[:300])
+        allfields.run(25)
+    except Exception as e:
+        log(f"publish: all-fields figures failed ({type(e).__name__}: {e}); keeping the last ones")
     try:
         with open(os.path.join(SITE_DATA, "summary.json")) as f:
             PREV = json.load(f)
     except Exception:
         PREV = {}
     c = db()
+    import master
+    c.executescript(master.SCHEMA)
     papers = c.execute("SELECT COUNT(*) FROM scope").fetchone()[0]
     prev_papers = ((PREV.get("scope") or {}).get("papers")) or 0
     if prev_papers and papers < 0.9 * prev_papers:
@@ -506,8 +545,11 @@ def run():
             return c.execute(sql).fetchone()[0]
         except Exception:
             return 0
+    wrong = master.problems(c, PREV.get("all_fields"))      # the gate: a list that fails its checks is never published
+    for w in wrong:
+        log("publish: NOT PUBLISHED:", w)
     summary = {
-        "updated": now_iso(),
+        "updated": now_iso(), "gate": wrong,
         "scope": {"papers": q("SELECT COUNT(*) FROM scope"),
                   "by_field": {FIELDS[f]: n for f, n in c.execute("SELECT field, COUNT(*) FROM scope WHERE field IN (32,33) GROUP BY field")}},
         "watch": {"metadata_baselined": q("SELECT COUNT(*) FROM meta_fp WHERE deposited!='none'"),
@@ -531,10 +573,12 @@ def run():
         "publishers": safe("publishers", insights.publishers, c),
         "correction_content": safe("correction_content", insights.correction_content, c),
         "repeat_authors": safe("repeat_authors", insights.repeat_authors, c),
-        "all_fields": safe("all_fields", all_fields, c),
+        "all_fields": PREV.get("all_fields") if wrong else safe("all_fields", all_fields, c),
     }
     if summary["funders"] and "adjusted" not in summary["funders"]:
         summary["funders"]["adjusted"] = safe("funders_adjusted", funders_adj.run, c, summary["funders"])
+    import quiet
+    safe("quiet", quiet.publish, c)
     flags = [{"doi": doi, "title": t, "journal": j, "where": KIND_LABEL.get(k, k), "detected": d[:10],
               "severity": sev, "summary": s, "detail": json.loads(det or "{}"), "evidence": json.loads(ev or "{}")}
              for doi, t, j, k, d, sev, s, det, ev in c.execute("""

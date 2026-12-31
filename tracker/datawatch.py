@@ -215,8 +215,13 @@ def run_register(c, d, b):
             for _ in range(3):
                 st, _, _, body = big(url)
                 if st == "ok":
-                    j = json.loads(body)
-                    break
+                    try:
+                        j = json.loads(body)
+                    except ValueError:                # a robot check or half an answer
+                        j = None
+                    if isinstance(j, dict) and (j.get("data") or s["seen"]):
+                        break
+                    j = None                          # an empty first page is a broken register, not an empty one
                 time.sleep(5)
             if j is None:
                 s["fails"] = s.get("fails", 0) + 1

@@ -664,6 +664,10 @@ def build_lists(c, ids, until):
 
 def web(c, pool, until):
     """Rereads that are due come first, then papers not read yet, taking turns between websites so none is hit hard."""
+    if not kv(c, "outage_fixed"):            # one-time: Springer Nature's outage (Dec. 24-29, 2026) was counted against its papers
+        c.execute("""UPDATE dr_doc SET fails=0, checked='2000-01-01', state=CASE WHEN h IS NULL THEN 'new' ELSE state END WHERE lane='W' AND fails>0
+                     AND (url LIKE '%nature.com%' OR url LIKE '%springer%' OR url LIKE '%biomedcentral%')""")
+        put(c, "outage_fixed", 1)
     due = (datetime.date.today() - datetime.timedelta(days=WEB_GAP)).isoformat()
     host = lambda u: urllib.parse.urlsplit(u).netloc.lower()
     tried = {}
@@ -693,6 +697,8 @@ def web(c, pool, until):
         if st == 304:
             n["same"] += 1
             c.execute("UPDATE dr_doc SET checked=?, pend=NULL, fails=0 WHERE k=?", (today(), k))
+        elif st >= 500:
+            n["blocked"] += 1                # the site is down: that says nothing about the paper, so just try again next run
         elif st != 200:
             n["blocked"] += st in (401, 403, 429, 0)
             c.execute("UPDATE dr_doc SET checked=?, fails=fails+1, state=CASE WHEN h IS NULL THEN 'blocked' ELSE state END WHERE k=?", (today(), k))

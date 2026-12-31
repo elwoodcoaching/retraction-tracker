@@ -91,9 +91,56 @@ def openalex_headers():
     return {"Authorization": f"Bearer {key}"} if key else None
 
 
+def tidy(w):
+    """One Crossref record with every field in the shape the rest of the code expects. Anything malformed is dropped, so a
+    single bad record can never stop a day's run. Returns None when there is no usable DOI."""
+    if not isinstance(w, dict) or not isinstance(w.get("DOI"), str) or not re.match(r"10\.\d{4,9}/\S", w["DOI"].strip()):
+        return None
+    w = dict(w)
+    for k in ("title", "container-title"):
+        if k in w:
+            v = w[k] if isinstance(w[k], list) else [w[k]]
+            w[k] = [x for x in v if isinstance(x, str)]
+    for k in ("publisher", "type", "volume", "issue", "page"):
+        if k in w and not isinstance(w[k], str):
+            w[k] = ""
+
+    def date(d):
+        if not isinstance(d, dict):
+            return {}
+        out = {}
+        p = d.get("date-parts")
+        if isinstance(p, list) and p and isinstance(p[0], list) and p[0] and all(isinstance(x, int) and not isinstance(x, bool) for x in p[0]):
+            y, m, dd = (p[0] + [1, 1])[:3]
+            if 1500 < y < 2200 and 1 <= m <= 12 and 1 <= dd <= 31:
+                out["date-parts"] = [p[0][:3]]
+        if isinstance(d.get("date-time"), str) and re.match(r"\d{4}-\d\d-\d\d", d["date-time"]):
+            out["date-time"] = d["date-time"]
+        return out
+    for k in ("created", "deposited", "issued", "indexed", "published"):
+        if k in w:
+            w[k] = date(w[k])
+    for k in ("update-to", "updated-by"):
+        if k in w:
+            keep = []
+            for u in w[k] if isinstance(w[k], list) else []:
+                if isinstance(u, dict) and isinstance(u.get("DOI"), str) and re.match(r"(https?://\S+/)?10\.\d{4,9}/\S", u["DOI"].strip()) and isinstance(u.get("type"), str):
+                    keep.append(dict(u, updated=date(u.get("updated")), source=u["source"] if isinstance(u.get("source"), str) else "publisher"))
+            w[k] = keep
+    if "assertion" in w:
+        w["assertion"] = [a for a in w["assertion"] if isinstance(a, dict)] if isinstance(w["assertion"], list) else []
+    return w
+
+
 def crossref(path="works", **params):
     params.setdefault("mailto", MAILTO)
-    return get(f"https://api.crossref.org/{path}", params)
+    d = get(f"https://api.crossref.org/{path}", params)
+    m = d.get("message") if isinstance(d, dict) else None
+    if isinstance(m, dict) and isinstance(m.get("items"), list):
+        m["items"] = [x for x in map(tidy, m["items"]) if x]
+    elif isinstance(m, dict) and "DOI" in m and path.startswith("works/"):
+        d["message"] = tidy(m) or m
+    return d
 
 
 def openalex(path="works", **params):
@@ -106,6 +153,8 @@ def norm_doi(d):
         return None
     d = d.strip().lower()
     d = re.sub(r"^https?://(dx\.)?doi\.org/", "", d)
+    d = d.replace("%3c", "<").replace("%3e", ">")                 # some lists escape the brackets in old Wiley DOIs
+    d = re.sub(r"^(10\.(\d{4,9})/\S{6,}?)10\.\2/\S+$", r"\1", d)     # and a few hold the same DOI pasted twice
     return d or None
 
 
@@ -156,6 +205,9 @@ CREATE INDEX IF NOT EXISTS main.notices_target ON notices(target_doi);
 -- Retraction Watch rows (retractions, expressions of concern, reasons).
 CREATE TABLE IF NOT EXISTS main.rw(target_doi TEXT, nature TEXT, date TEXT, reasons TEXT, subject TEXT, journal TEXT);
 CREATE INDEX IF NOT EXISTS main.rw_doi ON rw(target_doi);
+-- Every retracted paper from all three sources, one row each (built by master.py).
+CREATE TABLE IF NOT EXISTS main.retracted(key TEXT PRIMARY KEY, doi TEXT, date TEXT, sources TEXT, title TEXT, journal TEXT,
+  publisher TEXT, replaced INTEGER DEFAULT 0) WITHOUT ROWID;
 -- Papers named in notices that turned out to be outside scope.
 CREATE TABLE IF NOT EXISTS main.outscope(doi TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Field and domain of papers named in recent notices, in every field (for the all-fields board and counts).
@@ -222,6 +274,19 @@ def notice_since(c, doi, since_iso, slack_days=45):
     q = "SELECT 1 FROM {} WHERE target_doi=? AND (date IS NULL OR date>=?) LIMIT 1"
     return bool(c.execute(q.format("notices"), (doi, since)).fetchone()
                 or c.execute(q.format("rw"), (doi, since)).fetchone())
+
+
+def whole_site_gone(c, table, doi, bad, good=("ok",)):
+    """True if this paper's publisher is answering "not found" for a large share of its papers at once. That is a broken
+    or rebuilt website, not a set of quiet removals, so nothing is claimed about any one paper while it lasts."""
+    reg = doi.split("/")[0]
+    rows = dict(c.execute(f"SELECT state, COUNT(*) FROM {table} WHERE doi>=? AND doi<? AND checked>=date('now','-45 days') GROUP BY state",
+                          (reg + "/", reg + "0")).fetchall())
+    n_bad, n_good = sum(rows.get(s, 0) for s in bad), sum(rows.get(s, 0) for s in good)
+    if n_bad >= 5 and n_bad > 0.2 * (n_bad + n_good):
+        log(f"held: {reg} answers 'not found' for {n_bad} of {n_bad + n_good} papers, so {doi} is not reported")
+        return True
+    return False
 
 
 # Retraction reasons, grouped. Order matters: a retraction goes in the first group

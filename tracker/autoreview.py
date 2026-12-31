@@ -1,15 +1,12 @@
 """Decide what happens to every flag, so a person only sees the few that need judgment.
 
 Each flag gets one outcome, and the reason is kept with it:
-  publish   The publisher's own record says the paper is retracted, and 60 days on there is still no separate notice.
-            That is checkable fact, so it goes on the site marked "checked automatically".
   settled   A notice has appeared since, or the record came back. Nothing left to report.
-  routine   Ordinary housekeeping. Counted, not listed.
+  routine   Ordinary housekeeping, counted but not listed here. A paper marked retracted with no separate notice, or that
+            PubMed marks and the publisher doesn't, lands here too: quiet.py already puts it in the site's Pulled quietly table.
   wait      Too soon: a publisher gets 14 days to post a notice.
   ask       Anything that needs judgment: changed results, authors, disclosures, vanished papers. The strongest few go on
             ONE standing list, a single GitHub issue with tick boxes. Software never publishes these by itself.
-
-Set AUTO_PUBLISH=0 to send the first group to the list as well.
 """
 import datetime
 import json
@@ -21,14 +18,14 @@ import urllib.parse
 import publish
 from common import crossref, log, norm_doi, now_iso, openalex, today
 
-AUTO_PUBLISH = os.environ.get("AUTO_PUBLISH", "1") == "1"
 WAIT_DAYS = 14
 STALE_DAYS = 60
 SHOW = 5                 # per checker, so the list never holds more than 20
 LABEL = "tracker-list"
 TITLE = "Tracker: papers that need your decision"
 NAMES = {"main": "Social science and psychology", "shadow": "Publisher records, every field", "wide": "Vanished papers and quiet text edits",
-         "harvard": "Harvard Dataverse, before and after the outage"}
+         "harvard": "Harvard Dataverse, before and after the outage",
+         "springer": "Springer Nature, before and after the outage"}
 INTRO = ("Tick **Publish** or **Drop** under any paper. The tracker picks up your ticks on its next daily run, removes those papers and moves "
          "the next strongest ones up. Papers you leave alone go nowhere public.\n\n**Before publishing:** open the paper and check the change "
          "is real. The site says what changed, never why.\n")
@@ -70,10 +67,10 @@ def decide(item, m):
         if re.match(r"[\W_]*withdrawn\b", title, re.I) or not ((m or {}).get("volume") or (m or {}).get("page") or (m or {}).get("issue")):
             return "routine", "withdrawn before final publication"
         if re.match(r"[\W_]*retracted\b", title, re.I) or own:
-            return ("publish" if AUTO_PUBLISH else "ask"), "the publisher marks it retracted and no separate notice is on record"
+            return "routine", "listed in the Pulled quietly table (quiet.py)"
         return "settled", "the paper is no longer marked retracted"
     if "pubmed central marks this paper retracted" in what:
-        return "routine", "PubMed lists a notice that Crossref lacks"
+        return "routine", "listed in the Pulled quietly table (quiet.py)"
     if age(item["day"]) < WAIT_DAYS:
         return "wait", "giving the publisher time to post a notice"
     if age(item["day"]) > STALE_DAYS + WAIT_DAYS:

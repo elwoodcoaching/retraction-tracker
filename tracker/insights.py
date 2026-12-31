@@ -5,6 +5,8 @@ import datetime
 import json
 import statistics
 
+import master
+
 from common import ensure_titles, reason_group
 
 TODAY = lambda: datetime.date.today()
@@ -111,7 +113,7 @@ def publishers(c, min_n=25):
         p["removed"] += "Removed" in rs
         p["mill"] += reason_group(rs) == "paper mills and compromised peer review"
         dd = _days(od, d) if od and d else None
-        if dd is not None and dd >= 0:
+        if dd is not None and dd > 0 and not master.placeholder(doi, d, od):
             p["days"].append(dd)
     table = []
     for name, p in P.items():

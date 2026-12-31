@@ -171,7 +171,7 @@ def targets(c):
     """Retracted, withdrawn or removed papers in scope, most-cited first."""
     return c.execute("""SELECT x.doi, COALESCE(t.title,''), s.cites FROM (
         SELECT target_doi doi FROM notices WHERE kind IN ('Retraction','Withdrawal','Removal')
-        UNION SELECT target_doi FROM rw WHERE nature='Retraction') x
+        UNION SELECT target_doi FROM rw WHERE nature='Retraction' UNION SELECT doi FROM retracted WHERE doi IS NOT NULL) x
         JOIN scope s ON s.doi=x.doi LEFT JOIN titles t ON t.doi=x.doi
         WHERE s.cites >= 15 ORDER BY s.cites DESC""").fetchall()
 
