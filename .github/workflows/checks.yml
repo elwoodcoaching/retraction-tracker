@@ -1,0 +1,59 @@
+# Two jobs. "Tests" runs after every upload to the tracker folder and catches bugs before a night's run does.
+# "Health" runs every day and turns red (GitHub then emails you) if any tracker has quietly stopped working.
+name: Checks
+
+on:
+  push:
+    paths: ["tracker/**", ".github/workflows/**"]
+  schedule:
+    - cron: "7 15 * * *"   # daily, 15:07 UTC (8:07 a.m. in Arizona)
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  tests:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils zstd
+          pip install -q numpy
+      - name: Database safety
+        run: bash tracker/tests/state_test.sh
+      - name: Health check's own test
+        run: python tracker/tests/health_test.py
+      - name: Master list's own test
+        run: python tracker/tests/master_test.py
+      - name: Gate test (what may reach the site)
+        run: python tracker/tests/gate_test.py
+      - name: Quiet removals' own test
+        run: python tracker/tests/quiet_test.py
+      - name: Springer check's own test
+        run: python tracker/tests/springer_test.py
+      - name: Outage drill (18 scripts against a broken internet)
+        run: cd tracker && python tests/drill.py
+
+  health:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 200
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Is every tracker alive and telling the truth?
+        run: python tracker/health.py
